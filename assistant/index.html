@@ -140,7 +140,7 @@ main { padding: 20px; max-width: 1480px; margin: 0 auto; }
 .mrow:first-child { border-top: 0; }
 .mtitle { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; background: none; border: 0; padding: 0; text-align: left; cursor: pointer; }
 .mtitle:hover { color: var(--accent); }
-.mode-badge { font-size: 12px; font-weight: 700; padding: 3px 8px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); white-space: nowrap; }
+.mode-badge { font-size: 12px; font-weight: 700; padding: 3px 8px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); white-space: nowrap; max-width: 150px; overflow: hidden; text-overflow: ellipsis; }
 .mstatus { font-size: 12.5px; color: var(--muted); white-space: nowrap; }
 
 /* prep */
@@ -533,7 +533,8 @@ const minutesShape = (zh, voices = false) => `{
   "topics": [{"topic": "topic", "points": ["point"]}],
   "quotes": [{"who": "speaker", "quote": "their own words", "why": "why it matters, one line"}],
   "follow_up_email": {"subject": "subject", "body": "plain text body"},
-  "visual": {"title": "headline", "conclusions": ["conclusion"], "cards": [{"title": "heading", "subtitle": "takeaway", "bullets": ["point"]}]}${voices ? `,
+  "visual": {"title": "headline", "conclusions": ["conclusion"], "cards": [{"title": "heading", "subtitle": "takeaway", "bullets": ["point"]}]},
+  "project": {"name": "the project it belongs to", "why": "one short line"}${voices ? `,
   "voices": [{"voice": 3, "name": "who this voice is", "sure": 80}]` : ""}${zh ? `,
   "zh_hant": {"summary": "...", "key_points": ["..."], "decisions": ["..."], "actions": [{"task": "...", "owner": "...", "due": "..."}]}` : ""}
 }`;
@@ -544,6 +545,8 @@ const state = {
   settings: { myName: "", aiLang: "match", liveTier: "default", auto: true, autoEvery: 60, dictLang: "", zhMinutes: true },
   meetings: [],
   todos: [],
+  // The Claude projects that file meetings (written by their filing runs): { key, name, about, schedule, lastFiledAt }
+  projects: [],
   listsLoaded: false,
   cur: null,
   // a recording being turned into text: { m, st, watching }
@@ -625,7 +628,7 @@ async function initCaps() {
 }
 
 /* ---------- storage: claude.ai db, or this browser as a fallback ---------- */
-const P = { mode: "local", homeRef: null, idxCol: null, mtgCol: null, todoCol: null, local: { meetings: {}, index: {}, todos: {}, parts: {}, settings: {} } };
+const P = { mode: "local", homeRef: null, idxCol: null, mtgCol: null, todoCol: null, archCol: null, projCol: null, filedCol: null, local: { meetings: {}, index: {}, todos: {}, parts: {}, settings: {} } };
 // Old 狼人杀 games (from before this was meetings only) stay saved but aren't listed.
 const shown = (list) => list.filter((m) => m && m.mode !== "werewolf");
 const chains = new Map();
@@ -657,6 +660,9 @@ async function initStore() {
         P.idxCol = P.homeRef.collection("index");
         P.mtgCol = P.homeRef.collection("meetings");
         P.todoCol = P.homeRef.collection("todos");
+        P.archCol = P.homeRef.collection("archive");
+        P.projCol = P.homeRef.collection("projects");
+        P.filedCol = P.homeRef.collection("filed");
         P.mode = "db";
         return;
       }
@@ -697,6 +703,10 @@ function subscribeLists() {
       state.todos = snap.docs.map((d) => d.data()).filter(Boolean);
       onListsChanged();
     }, dbErr);
+    P.projCol.limit(100).onSnapshot((snap) => {
+      state.projects = snap.docs.map((d) => obj(d.data())).filter((x) => str(x.name)).sort((a, b) => str(a.name).localeCompare(str(b.name)));
+      onListsChanged();
+    }, (e) => console.warn("projects", e));
   } else {
     state.meetings = shown(Object.values(P.local.index)).sort((a, b) => b.updatedAt - a.updatedAt);
     state.todos = Object.values(P.local.todos);
@@ -710,11 +720,12 @@ function meetingDocData(m) {
   if (rest.prep && rest.prep.background && rest.prep.background.length > 20000) rest.prep = { ...rest.prep, background: rest.prep.background.slice(0, 20000) };
   return clone(rest);
 }
-const indexData = (m) => ({ id: m.id, mode: m.mode, title: m.title || "", status: m.status, createdAt: m.createdAt, updatedAt: m.updatedAt, startedAt: m.startedAt || null });
-async function saveMeeting(m = state.cur) {
+const indexData = (m) => ({ id: m.id, mode: m.mode, title: m.title || "", status: m.status, createdAt: m.createdAt, updatedAt: m.updatedAt, startedAt: m.startedAt || null, project: m.project ? m.project.name : "", folder: m.folder || "" });
+// keepTime: a change that isn't news (filing an earlier meeting), so it keeps its place in Recent.
+async function saveMeeting(m = state.cur, keepTime = false) {
   if (!m) return;
-  state.dirtyMeeting = false;
-  m.updatedAt = Date.now();
+  if (m === state.cur) state.dirtyMeeting = false;
+  if (!keepTime || !m.updatedAt) m.updatedAt = Date.now();
   const data = meetingDocData(m), idx = indexData(m);
   if (P.mode === "db") {
     const ref = P.mtgCol.doc(m.id), iref = P.idxCol.doc(m.id);
@@ -788,6 +799,7 @@ async function deleteMeeting(id) {
       const parts = await ref.collection("parts").get();
       for (const d of parts.docs) await ref.collection("parts").doc(d.id).delete();
     } catch (e) { dbErr(e); }
+    await dropFiling(id);
     await serial(ref.path, () => ref.delete()).catch(dbErr);
     const iref = P.idxCol.doc(id);
     await serial(iref.path, () => iref.delete()).catch(dbErr);
@@ -952,7 +964,8 @@ document.addEventListener("visibilitychange", () => { if (document.visibilitySta
 
 /* ---------- meetings ---------- */
 function normalizeMeeting(m) {
-  m.prep = { when: "", attendees: "", goal: "", background: "", lang: "match", files: [], ...obj(m.prep) };
+  m.prep = { when: "", attendees: "", goal: "", background: "", lang: "match", files: [], project: "", ...obj(m.prep) };
+  m.project = m.project && str(obj(m.project).name) ? m.project : null;
   m.prep.files = arr(m.prep.files, 10);
   m.segs = Array.isArray(m.segs) ? m.segs : [];
   m.mode = m.mode === "werewolf" ? "werewolf" : "meeting";
@@ -1043,7 +1056,7 @@ function renderCurrentBox() {
   const m = state.cur;
   if (!m) return;
   box.append(
-    h("span", { class: "mode-badge" }, "Meeting"),
+    h("span", { class: "mode-badge", title: m.project ? `Project: ${m.project.name}` : "" }, m.project ? m.project.name : "Meeting"),
     h("span", { class: "current-title", title: titleOf(m) }, titleOf(m)),
   );
   if (isListening()) box.append(h("span", { class: "pill on" }, h("span", { class: "dot" }), "Listening"));
@@ -1150,7 +1163,7 @@ function renderHome() {
     const list = h("div");
     for (const m of state.meetings.slice(0, 40)) {
       list.append(h("div", { class: "mrow" },
-        h("span", { class: "mode-badge" }, "Meeting"),
+        h("span", { class: "mode-badge", title: m.project ? `Project: ${m.project}` : "" }, m.project || "Meeting"),
         h("button", { type: "button", class: "mtitle", onclick: () => openMeeting(m.id) }, m.title || "Untitled meeting"),
         h("span", { class: "mstatus" }, `${STATUS_WORD[m.status] || "Preparing"} · ${fmtDate(m.startedAt || m.createdAt)}`),
         h("button", { type: "button", class: "btn small ghost", "aria-label": "Delete " + (m.title || "meeting"), onclick: () => confirmDelete(m) }, "Delete")));
@@ -1173,7 +1186,7 @@ function renderHome() {
   v.append(h("div", { class: "home-grid" }, left, right));
 }
 function confirmDelete(m) {
-  const md2 = modal("Delete this?", h("p", null, `“${m.title || "Untitled"}” and its transcript will be deleted. Follow-ups already created stay.`), [
+  const md2 = modal("Delete this?", h("p", null, `“${m.title || "Untitled"}” and its transcript will be deleted. Follow-ups already created stay${m.project && canFile() ? ", and so does a copy already filed in a Claude project" : ""}.`), [
     h("button", { type: "button", class: "btn", onclick: () => md2.close() }, "Cancel"),
     h("button", { type: "button", class: "btn live", onclick: async () => { md2.close(); await deleteMeeting(m.id); toast("Deleted."); } }, "Delete"),
   ]);
@@ -1193,6 +1206,7 @@ function renderSettingsCard() {
         h("div", { class: "field" }, h("label", { for: "setTier" }, "Live updates"), selectEl("setTier", [["default", "Thorough (better reads)"], ["quick", "Fast (lighter on usage)"]], s.liveTier, set("liveTier"))),
         h("div", { class: "field" }, h("label", { for: "setEvery" }, "Auto-update at most every"), selectEl("setEvery", [["30", "30 seconds"], ["45", "45 seconds"], ["60", "1 minute"], ["120", "2 minutes"], ["300", "5 minutes"]], String(s.autoEvery), (v2) => set("autoEvery")(Number(v2))))),
       h("label", { class: "check" }, h("input", { type: "checkbox", checked: s.zhMinutes !== false, onchange: (e) => set("zhMinutes")(e.target.checked) }), "Add a 繁體中文 version to meeting minutes"),
+      filingField(),
       notesField()));
 }
 function notesField() {
@@ -1230,6 +1244,9 @@ function meetingForm(m) {
       h("div", { class: "field" }, h("label", { for: "pWhen" }, "When and where"), bindField(h("input", { id: "pWhen", value: p.when, placeholder: "Mon 10am, Level 45 / Teams" }), (val) => { p.when = val; })),
       h("div", { class: "field" }, h("label", { for: "pLang" }, "Language"), selectEl("pLang", MEETING_LANGS, p.lang, (val) => { p.lang = val; state.dirtyMeeting = true; }))),
     h("div", { class: "field" }, h("label", { for: "pAtt" }, "Who's there"), bindField(h("input", { id: "pAtt", value: p.attendees, placeholder: "Names, roles, emails, comma-separated" }), (val) => { p.attendees = val; })),
+    h("div", { class: "field" }, h("label", { for: "pProject" }, "Project (optional)"),
+      bindField(h("input", { id: "pProject", value: p.project, list: "pProjectList", maxlength: "80", placeholder: "Leave it blank and Claude picks one with the minutes" }), (val) => { p.project = val.trim(); }),
+      h("datalist", { id: "pProjectList" }, knownProjects().map((x) => h("option", { value: x.name })))),
     h("div", { class: "field" }, h("label", { for: "pGoal" }, "What you want out of it"), bindField(h("textarea", { id: "pGoal", rows: "2", style: "min-height:64px" }, p.goal), (val) => { p.goal = val; })),
     h("div", { class: "field" }, h("label", { for: "pBg" }, "Background"),
       bindField(h("textarea", { id: "pBg", rows: "9", maxlength: "20000", placeholder: "Paste emails, notes, numbers, history with these people, anything useful." }, p.background), (val) => { p.background = val; }),
@@ -1547,6 +1564,7 @@ function promptMinutes(m) {
     `- actions: every follow-up, with an owner (use "${name}" for the user) and a due date as YYYY-MM-DD when one is stated or clearly implied (today is ${localISODate()}), otherwise empty.`,
     `- follow_up_email: a short email from ${name} to the attendees recapping decisions and next steps, in the meeting's main language. Plain text, no signature.`,
     "- visual: headline, 2-4 core conclusions, exactly 3 cards; wrap key figures and names in **double asterisks**.",
+    projectRule(m),
     `- ${langLine()}`,
     zh ? "- zh_hant: the summary, key points, decisions and actions in Traditional Chinese (繁體中文)." : "",
   ].filter(Boolean).join("\n");
@@ -1776,7 +1794,10 @@ async function generateMinutes() {
       if (state.dirtySegs) await saveSegs(m);
     }
     m.minutes.quotes = saidQuotes(m, m.minutes.quotes);
+    takeProject(m, data);
+    if (m.project && canQueue()) folderFor(m);
     await saveMeeting(m);
+    queueFiling(m);
     const added = await addActionsAsTodos(m);
     state.minutesBusy = false;
     renderCurrentBox();
@@ -2348,6 +2369,224 @@ function minutesMarkdown(m) {
   return lines.join("\n");
 }
 const transcriptText = (m) => m.segs.map((s) => (s.kind === "event" ? `— ${s.text} —` : `[${fmtClock(s.t)}] ${s.kind === "note" ? "(note) " : s.sp ? s.sp + ": " : s.v > 0 ? `Voice ${voiceOrd(s.v)}: ` : ""}${s.text}`)).join("\n");
+/* ---------- filing into Claude projects ----------
+   Once the minutes are written, a meeting belongs to a project: the one named in its plan, or the one
+   Claude picks with the minutes. AllKnowing then keeps it ready to file: home/archive/<id> says what it is
+   and where it goes (kept small, so a run can read many), and its chunks hold the minutes as a document
+   (chunks/minutes) and the transcript in pieces (chunks/c000…). The filing run in each Claude project (the
+   allknowing-filing skill, on a schedule) copies that project's meetings into its meetings folder, so
+   Claude has them in every chat there. The run writes what it filed to home/filed/<id> and the projects it
+   serves to home/projects; the page never writes those, and the run never writes the archive. Only
+   claude.ai's own store can be read by the run: on the Mac mini the copies wait there for now. */
+const CHUNK_CHARS = 30000;
+const canQueue = () => P.mode === "db" && !!P.archCol;
+const canFile = () => canQueue() && !(window.claude && window.claude.standalone);
+const keptOnMac = () => canQueue() && !!(window.claude && window.claude.hub);
+// Where the meeting goes in its project, fixed the first time so a later title change doesn't file it twice.
+function folderFor(m) {
+  if (m.folder) return m.folder;
+  const day = localISODate(new Date(m.startedAt || m.createdAt || Date.now()));
+  const base = `meetings/${day} ${safeName(titleOf(m)).replace(/^[.\s]+/, "").slice(0, 70) || "Meeting"}`;
+  const taken = new Set(state.meetings.filter((x) => x.id !== m.id && x.folder).map((x) => x.folder));
+  let f = base;
+  for (let n = 2; taken.has(f); n++) f = `${base} (${n})`;
+  m.folder = f;
+  return f;
+}
+// The transcript in pieces of at most max characters, cut between lines.
+function chunkText(text, max = CHUNK_CHARS) {
+  const out = [];
+  let cur = "";
+  const add = (s) => {
+    if (cur && cur.length + 1 + s.length > max) { out.push(cur); cur = ""; }
+    cur = cur ? `${cur}\n${s}` : s;
+  };
+  for (const line of String(text || "").split("\n")) for (let i = 0; i === 0 || i < line.length; i += max) add(line.slice(i, i + max));
+  if (cur) out.push(cur);
+  return out;
+}
+// The projects Claude can file under: the Claude projects that file meetings (with what each is about),
+// then names used before, newest first.
+function knownProjects() {
+  const seen = new Set();
+  const out = [];
+  const add = (name, about = "") => {
+    const k = normKey(name);
+    if (!k || seen.has(k)) return;
+    seen.add(k);
+    out.push({ name: str(name, 80), about: str(about, 200) });
+  };
+  for (const p of state.projects) add(p.name, p.about);
+  for (const m of state.meetings) if (m.project) add(m.project);
+  return out.slice(0, 30);
+}
+// Two names for one project: the same once case, spaces and punctuation are set aside, or one inside the other.
+function sameProject(a, b) {
+  const x = normKey(a).replace(/\s+/g, ""), y = normKey(b).replace(/\s+/g, "");
+  return !!x && !!y && (x === y || (Math.min(x.length, y.length) >= 3 && (x.includes(y) || y.includes(x))));
+}
+// The Claude project that takes meetings filed under this name: its own name, or a name it has taken before.
+const servedBy = (name) => state.projects.find((p) => sameProject(p.name, name) || arr(p.aliases, 50).some((a) => normKey(a) === normKey(name))) || null;
+// What Claude is told about the project, with the minutes (or on its own, for an earlier meeting).
+function projectRule(m) {
+  const own = str(m.prep.project, 80);
+  if (own) return `- project: the user filed this meeting under "${own}": give exactly that as the name, and leave why empty.`;
+  const list = knownProjects();
+  const pick = list.length
+    ? `Pick one of the user's projects: ${list.map((p) => `"${p.name}"${p.about ? ` (${p.about})` : ""}`).join("; ")}. If the background, goal or plan names a project, take that one. If none of these fits, give`
+    : "If the background, goal or plan names a project, take that one. Otherwise give";
+  return `- project: which of the user's projects this meeting belongs to, so it is filed with the rest of that work. ${pick} a short new name (2-4 words) for the work it is part of, the way the user would name a project (a company, a client, a deal). why: one short line on why.`;
+}
+function takeProject(m, data) {
+  const own = str(m.prep.project, 80);
+  if (own) { m.project = { name: own, by: "you", why: "" }; return; }
+  if (m.project && m.project.by === "you") return;
+  const p = obj(obj(data).project);
+  const name = str(p.name, 80).replace(/^["“”']+|["“”']+$/g, "");
+  if (name) m.project = { name, by: "claude", why: str(p.why, 200) };
+}
+function filingMinutes(m) {
+  const how = m.transcribed ? `transcribed from ${m.sourceName || "a recording"}` : m.source === "import" ? `imported from ${m.sourceName || "a transcript"}` : "recorded live";
+  return `${minutesMarkdown(m)}\n---\nProject: ${m.project.name} · ${how} with AllKnowing · the transcript is in this folder\n`;
+}
+// Ready to file: the pieces of the transcript first, so the entry never counts more than are there.
+async function queueFiling(m) {
+  if (!canQueue() || !m || !m.minutes || !m.project) return;
+  try {
+    const ref = P.archCol.doc(m.id);
+    const before = obj((await ref.get()).data());
+    const pieces = chunkText(transcriptText(m));
+    const piece = (i) => ref.collection("chunks").doc("c" + String(i).padStart(3, "0"));
+    const mins = ref.collection("chunks").doc("minutes");
+    await serial(mins.path, () => mins.set({ text: filingMinutes(m) }));
+    for (let i = 0; i < pieces.length; i++) { const c = piece(i); await serial(c.path, () => c.set({ text: pieces[i] })); }
+    for (let i = pieces.length; i < (Number(before.chunks) || 0); i++) { const c = piece(i); await serial(c.path, () => c.delete()); }
+    const at = Date.now();
+    await serial(ref.path, () => ref.set({
+      id: m.id, title: titleOf(m), date: localISODate(new Date(m.startedAt || m.createdAt || at)), startedAt: m.startedAt || m.createdAt || null,
+      project: m.project.name, projectBy: m.project.by, why: m.project.why || "", folder: folderFor(m), attendees: str(m.prep.attendees, 500),
+      chunks: pieces.length, lines: m.segs.length, version: at, updatedAt: at,
+    }));
+    if (state.cur === m && state.route === "after") showFilingStatus(m);
+  } catch (e) { dbErr(e); }
+}
+async function dropFiling(id) {
+  if (!canQueue()) return;
+  try {
+    const ref = P.archCol.doc(id);
+    const before = obj((await ref.get()).data());
+    const names = ["minutes", ...Array.from({ length: Number(before.chunks) || 0 }, (_, i) => "c" + String(i).padStart(3, "0"))];
+    for (const name of names) { const c = ref.collection("chunks").doc(name); await serial(c.path, () => c.delete()); }
+    await serial(ref.path, () => ref.delete());
+  } catch (e) { dbErr(e); }
+}
+// Where the meeting is, as far as filing goes, in a line for the minutes screen.
+async function filingStatus(m) {
+  if (!m.project) return "";
+  if (!canFile()) return keptOnMac() ? "Meetings kept on your Mac mini aren't filed into Claude projects yet." : "Filing into Claude projects works in the claude.ai version of AllKnowing.";
+  let filed = null, entry = null;
+  try {
+    const [a, b] = await Promise.all([P.filedCol.doc(m.id).get(), P.archCol.doc(m.id).get()]);
+    filed = a.exists ? obj(a.data()) : null;
+    entry = b.exists ? obj(b.data()) : null;
+  } catch { /* say what's known */ }
+  const serving = servedBy(m.project.name);
+  const when = (p) => (p && p.schedule ? ` (${p.schedule})` : "");
+  // filed.tag is the name the meeting had when that project filed it.
+  if (filed && entry && filed.version === entry.version) return `Filed in your Claude project “${filed.project}”, in ${filed.folder}, ${fmtDate(filed.at)}.`;
+  if (filed && normKey(filed.tag) !== normKey(m.project.name)) return serving && !sameProject(serving.name, filed.project) ? `In your Claude project “${filed.project}” for now. It moves to “${serving.name}” with that project's next filing${when(serving)}.` : serving ? `In your Claude project “${filed.project}”. The change goes in with its next filing${when(serving)}.` : `In your Claude project “${filed.project}” for now. No Claude project is filing “${m.project.name}” yet: open that project in Claude and say “set up AllKnowing filing”.`;
+  if (filed) return `In your Claude project “${filed.project}”. The latest version goes in with its next filing${when(servedBy(filed.project))}.`;
+  if (serving) return `Goes into your Claude project “${serving.name}” with its next filing${when(serving)}.`;
+  return `No Claude project is filing “${m.project.name}” yet. Open that project in Claude and say “set up AllKnowing filing”.`;
+}
+async function showFilingStatus(m) {
+  const text = await filingStatus(m);
+  const el = $("#filingStatus");
+  if (el && state.cur === m) el.textContent = text;
+}
+function projectRow(m) {
+  const p = m.project;
+  const row = h("div", { class: "row", style: "margin-top:2px;gap:6px 10px" },
+    h("span", { class: "muted small-text" }, "Project"),
+    h("strong", null, p ? p.name : "Not chosen yet"),
+    p && p.by === "claude" ? h("span", { class: "muted small-text" }, p.why ? `picked by Claude: ${p.why}` : "picked by Claude") : null,
+    h("button", { type: "button", class: "btn small ghost", onclick: () => openProjectPicker(m) }, p ? "Change" : "Choose"),
+    h("span", { id: "filingStatus", class: "muted small-text", style: "flex-basis:100%" }, ""));
+  if (p) showFilingStatus(m);
+  return row;
+}
+function openProjectPicker(m) {
+  const input = h("input", { placeholder: "Or type a project name", maxlength: "80", "aria-label": "Project name" });
+  const choose = async (name) => {
+    name = str(name, 80);
+    if (!name) return;
+    md.close();
+    m.project = { name, by: "you", why: "" };
+    m.prep.project = name;
+    if (canQueue()) folderFor(m);
+    state.dirtyMeeting = true;
+    await flushSaves();
+    await queueFiling(m);
+    if (state.route === "after" && state.cur === m) renderAfter();
+    toast(`Filed under ${name}.`, "good");
+  };
+  input.addEventListener("keydown", (e) => { if (e.key === "Enter") choose(input.value); });
+  const list = knownProjects();
+  const md = modal("Which project is this for?", h("div", { class: "stack", style: "gap:12px" },
+    list.length ? h("div", { class: "row" }, list.map((x) => h("button", { type: "button", class: `btn small${m.project && sameProject(x.name, m.project.name) ? " primary" : ""}`, onclick: () => choose(x.name) }, x.name))) : null,
+    h("div", { class: "row" }, input, h("button", { type: "button", class: "btn small", onclick: () => choose(input.value) }, "Use this")),
+    h("p", { class: "muted small-text", style: "margin:0" }, "It goes into that Claude project's meetings folder, with the transcript, at its next filing.")),
+    [h("button", { type: "button", class: "btn", onclick: () => md.close() }, "Cancel")]);
+  setTimeout(() => input.focus(), 50);
+}
+function promptProject(m) {
+  const n = obj(m.minutes);
+  return [
+    "Which of the user's projects does this meeting belong to?",
+    "", `MEETING: ${titleOf(m)}`, m.prep.attendees ? `Attendees: ${m.prep.attendees}` : "", m.prep.goal ? `The user's goal: ${m.prep.goal}` : "",
+    m.prep.background ? `Background: ${headByBytes(m.prep.background, 3000)}` : "",
+    n.summary ? `Summary: ${n.summary}` : "", arr(n.decisions).length ? `Decisions: ${n.decisions.slice(0, 6).join("; ")}` : "",
+    "", 'Reply with only a JSON object: {"project": {"name": "the project", "why": "one short line"}}',
+    projectRule(m),
+  ].filter(Boolean).join("\n");
+}
+// Meetings whose minutes were written before filing: Claude picks each one's project, and it's made ready to file.
+async function fileEarlier(btn) {
+  if (!canFile() || !aiReady()) return;
+  const todo = state.meetings.filter((x) => x.status === "done" && !x.folder);
+  if (!todo.length) { toast("Every meeting with minutes is already filed or on its way.", "good"); return; }
+  if (btn) btn.disabled = true;
+  let n = 0;
+  try {
+    for (const x of todo) {
+      if (btn) btn.textContent = `Filing ${n + 1} of ${todo.length}…`;
+      const m = state.cur && state.cur.id === x.id ? state.cur : await loadMeeting(x.id);
+      if (!m || !m.minutes) continue;
+      if (!m.project) {
+        try { takeProject(m, await cap.sample.json(promptProject(m), { modelTier: "quick", cache: false })); }
+        catch (e) { aiErr(e, "filing"); break; }
+      }
+      if (!m.project) continue;
+      folderFor(m);
+      await saveMeeting(m, true);
+      await queueFiling(m);
+      n++;
+    }
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = "File earlier meetings"; }
+  }
+  toast(n ? `${plural(n, "earlier meeting")} ready to file. Each goes into its Claude project at that project's next filing.` : "No earlier meetings to file.", "good", 6000);
+}
+function filingField() {
+  if (!canQueue()) return null;
+  const list = state.projects;
+  return h("div", { class: "field" }, h("span", { class: "label" }, "Filing into Claude projects"),
+    list.length ? h("ul", { class: "plain-list small-text", style: "margin:0" }, list.map((p) => h("li", null, h("strong", null, p.name), p.schedule ? ` · ${p.schedule}` : "", p.lastFiledAt ? ` · last filed ${fmtDate(p.lastFiledAt)}` : ""))) : null,
+    h("span", { class: "hint" }, canFile()
+      ? `After the minutes are written, each meeting goes into its Claude project's meetings folder, with the transcript, so Claude has it in every chat there. Claude picks the project, or uses the one in your plan. ${list.length ? "To add a project" : "To start"}: open that project in Claude and say “set up AllKnowing filing”.`
+      : "Meetings kept on your Mac mini aren't filed into Claude projects yet. Ones recorded in the claude.ai version are."),
+    canFile() ? h("div", { class: "row" }, h("button", { type: "button", class: "btn small", onclick: (e) => fileEarlier(e.currentTarget) }, "File earlier meetings")) : null);
+}
 // True when the file went out (not when it was copied instead, or the save was cancelled).
 async function saveFile(filename, data) {
   if (!cap.downloads) { await copy(data); toast("Downloads aren't available here, so it was copied to your clipboard instead.", "warn", 6000); return false; }
@@ -2550,7 +2789,8 @@ function renderAfter() {
         n ? h("button", { type: "button", class: "btn", onclick: () => copy(minutesMarkdown(m)) }, "Copy") : null,
         m.segs.length ? h("button", { type: "button", class: "btn ghost", onclick: () => saveFile(`${safeName(titleOf(m))} - transcript.txt`, transcriptText(m)) }, "Transcript") : null,
         m.source === "import" ? null : h("button", { type: "button", class: "btn ghost", onclick: () => go("live") }, "Back to live"))),
-    h("div", { id: "minStatus", class: "status-line", style: "margin-top:8px" })));
+    h("div", { id: "minStatus", class: "status-line", style: "margin-top:8px" }),
+    n ? projectRow(m) : null));
   if (state.minutesBusy) setMinutesStatus("Writing… usually 30-90 seconds.", "busy");
   // Hours of talk: more than goes into one request for minutes, so say which end is kept whole.
   if (txChars(m) > 50000 && bytes(txLines(m, Infinity)) > MINUTES_TRANSCRIPT_BYTES) v.append(h("div", { class: "banner" }, h("span", null, "This is a very long transcript. The minutes cover the later part in full and may miss detail from the start.")));

@@ -47,6 +47,9 @@ jobs:
       - name: Check the way round Outlook's refusal (calendar file, Outlook on the web)
         run: node assistant/check-outlook.cjs
 
+      - name: Check filing into Claude projects (the page's side)
+        run: node assistant/check-filing.cjs
+
       - name: Check the Mac mini's server
         run: node assistant/check-hub.cjs
 

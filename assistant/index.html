@@ -1456,7 +1456,11 @@ const VOICE_NOTE = "vN in a tag is the voice the speech service heard for that l
 function voiceNote(m) {
   let note = VOICE_NOTE;
   const blocks = new Set(m.segs.filter((x) => x.v > 0).map((x) => Math.floor(x.v / VOICE_STEP)));
-  if (blocks.size > 1 && !m.transcribed) note += ` The numbers start again in a new block of ${VOICE_STEP} (v1 on, v21 on, …) each time listening was restarted, so one person can have a number in more than one block.`;
+  if (blocks.size > 1 && !m.transcribed) {
+    note += m.source === "import"
+      ? ` The transcript came from more than one file, and each file numbered its own voices, so each file has its own block of ${VOICE_STEP} (v1 on, v21 on, …) and one person can have a number in more than one block.`
+      : ` The numbers start again in a new block of ${VOICE_STEP} (v1 on, v21 on, …) each time listening was restarted, so one person can have a number in more than one block.`;
+  }
   const joins = arr(obj(m.transcribed).joins, 20).filter((x) => x > 0);
   if (joins.length) note += ` This recording was put into text in ${joins.length + 1} parts, joined at about ${joins.map(fmtClock).join(" and ")}. Someone who said nothing in the minutes around a join can come back with a new number after it, so one person may have one number before a join and another after.`;
   return note;
@@ -1840,8 +1844,8 @@ const LISTEN_MSG = {
   viewer_stopped: "Listening stopped.",
   hidden: "Listening paused because this tab or window was hidden. Tap Resume to carry on, and keep this tab in front.",
   time_limit: "One listening session lasts up to 60 minutes. Tap Resume to carry on.",
-  not_granted: "Dictation is switched off for AllKnowing, or the browser blocked the microphone. Turn it on in this page's Permissions menu, then tap Start.",
-  dismissed: "You closed the permission question. Tap Start to be asked again.",
+  not_granted: "AllKnowing wasn't allowed to listen. Check that Dictation is on in this page's Permissions menu, and that your browser and your computer's privacy settings allow the microphone. Then tap Resume listening.",
+  dismissed: "You closed the permission question. Tap Resume listening to be asked again.",
   unavailable: "Dictation isn't available for this language or account here. Pick another listening language, or type below.",
   rate_limited: "Too many dictation sessions at once. Wait a moment, then tap Resume.",
   upstream_error: "The microphone or the speech service failed. Tap Resume to try again.",
@@ -1870,7 +1874,7 @@ function noListenWhy() {
   const ua = navigator.userAgent || "";
   const ipad = /Macintosh/.test(ua) && navigator.maxTouchPoints > 1;
   if (/iPhone|iPad|iPod/.test(ua) || ipad) return "claude.ai can't listen on an iPhone or iPad. The AllKnowing web app can: open it from your Mac mini's link.";
-  if (/Electron\/|Claude\//.test(ua)) return "The Claude app only lets this page listen in its main window, beside a chat. Open AllKnowing from the chat there, not in a separate window, and update the app if it still says this.";
+  if (/Electron\/|Claude\//.test(ua)) return "The Claude app only lets this page listen in its main window, beside a chat, not in a separate window. Open AllKnowing from a chat there, or open claude.ai in Chrome and use it there.";
   if (/Android/.test(ua) && /; wv\)/.test(ua)) return "The Claude app on a phone can't listen. Open claude.ai in Chrome instead, or use the AllKnowing web app.";
   if (/Firefox\//.test(ua)) return "Firefox can't listen in claude.ai. Open this page in Chrome or Edge, or in the Claude desktop app.";
   if (/Safari\//.test(ua) && !/Chrome\/|Chromium\/|Edg\//.test(ua)) return "Safari can't listen in claude.ai. Open this page in Chrome or Edge, or in the Claude desktop app.";
@@ -1926,11 +1930,12 @@ function startListening() {
   }).catch((e) => {
     const code = (e && e.code) || "upstream_error";
     if (code === "stopped") return;
-    state.listenNote = (e && e.userMessage) || LISTEN_MSG[code] || (code === "no_gesture" ? "Tap Start again." : `Couldn't start listening (${code}).`);
+    // By now the meeting has started, so the button reads Resume listening.
+    state.listenNote = (e && e.userMessage) || LISTEN_MSG[code] || (code === "no_gesture" ? "Tap Resume listening again." : `Couldn't start listening (${code}).`);
     if (code === "unavailable" && lang && !state.settings.dictLang) {
       // The language taken from the meeting setup isn't served here: fall back next time.
       state.skipSetupLang = true;
-      state.listenNote = "Listening in this meeting's language isn't available here. Tap Start again to listen in your browser's language, or pick a language from the list.";
+      state.listenNote = "Listening in this meeting's language isn't available here. Tap Resume listening to listen in your browser's language, or pick a language from the list.";
     }
     renderListenUI();
   });
@@ -2193,11 +2198,12 @@ function renderListenUI() {
     else if (!cap.dict) note.append(h("div", { class: "banner" }, h("span", null, `${noListenWhy()} Meanwhile, type below, or turn on “Add typed text automatically” and use your computer's own dictation (Win+H on Windows, press Fn twice on a Mac).`)));
   }
 }
-function segEl(s) {
+// ord: only in the import preview, where the lines aren't a meeting's yet (their voices in order heard).
+function segEl(s, ord) {
   if (s.kind === "event") return h("div", { class: "seg event" }, `— ${s.text} —`);
   return h("div", { class: "seg" + (s.kind === "note" ? " note" : "") },
     h("span", { class: "meta" }, fmtClock(s.t)),
-    s.kind === "note" ? h("span", { class: "sp" }, "Note") : speakerTag(s),
+    s.kind === "note" ? h("span", { class: "sp" }, "Note") : speakerTag(s, ord),
     h("span", { class: "tx" }, doubtParts(s)));
 }
 // The line's text, with the words the speech models didn't agree on marked; a tap says what else was heard.
@@ -2215,8 +2221,10 @@ function doubtParts(s) {
   out.push(s.text.slice(at));
   return out;
 }
-function speakerTag(s) {
+function speakerTag(s, ord) {
   const m = state.cur;
+  // A file's unnamed speaker, before it's imported: nothing to tap yet (the open meeting isn't this one).
+  if (ord && s.v) return h("span", { class: "sp unsure", title: "A speaker the file didn't name. The minutes will try to name them, and you can tap to change it once it's imported." }, "Voice " + (ord.get(s.v) || "?"));
   if (m && s.v) {
     // A meeting line with a voice: tap the tag to say whose voice it is.
     const known = obj(obj(m.voices)[s.v]);
@@ -3326,6 +3334,22 @@ function jsonStrings(o) {
   const long = strings.filter((x) => x.length > 200);
   return long.join("\n\n");
 }
+// Speakers a transcription tool told apart but couldn't name: WhisperX and pyannote's SPEAKER_00, Otter's
+// "Speaker 2", AssemblyAI's "Speaker A", 讯飞 and 通义's 说话人1 / 发言人1. They become voices, as in a
+// live meeting, so the minutes can say whose each one is and a tap names one everywhere.
+const ANON_SPEAKER = /^(?:speaker(?:[\s_-]?\d{1,3}|[\s_-][a-z])|(?:说话人|发言人)\s*\d{1,3})$/i;
+// Within one file: each such label gets a voice number (1, 2, …) in the order first heard.
+function voicesFromLabels(segs) {
+  const seen = new Map();
+  for (const s of segs) {
+    if (!s.sp || !ANON_SPEAKER.test(s.sp)) continue;
+    const key = s.sp.toLowerCase().replace(/[\s_-]+/g, "").replace(/(\D)0+(?=\d)/, "$1");
+    if (!seen.has(key)) seen.set(key, seen.size + 1);
+    s.v = seen.get(key);
+    s.sp = "";
+  }
+  return segs;
+}
 function parseTranscript(text, name = "") {
   let t = String(text || "").replace(/^\uFEFF/, "");
   if (!t.trim()) return [];
@@ -3339,6 +3363,12 @@ function parseTranscript(text, name = "") {
       else t = jsonStrings(o) || t;
     }
   }
+  // Whisper and WhisperX's .tsv: a "start, end, text" header, then times in milliseconds.
+  if (!segs && /^start\tend\ttext\s*$/.test(t.split("\n", 1)[0])) {
+    const rows = t.split("\n").slice(1).map((l) => l.split("\t")).filter((c) => c.length >= 3 && /^\d+$/.test(c[0].trim()))
+      .map((c) => ({ t: Number(c[0]) / 1000, end: Number(c[1]) / 1000 || Number(c[0]) / 1000, sp: "", text: c.slice(2).join(" ").trim() })).filter((r) => r.text);
+    if (rows.length) segs = splitLong(mergeSegs(rows, 4, 600));
+  }
   if (!segs) {
     const cueCount = (t.match(new RegExp(CUE_RE.source, "gm")) || []).length;
     segs = /^\s*WEBVTT/.test(t) || cueCount >= 2 ? splitLong(parseCues(t)) : parseGeneric(t);
@@ -3346,17 +3376,81 @@ function parseTranscript(text, name = "") {
   // Clock times (10:02:15) rather than time into the recording: count from the first line instead.
   const t0 = segs.reduce((mn, x) => Math.min(mn, x.t), Infinity);
   if (Number.isFinite(t0) && t0 >= 3600) for (const x of segs) x.t -= t0;
-  return segs;
+  // After the lines are joined up, so two unnamed speakers are never merged into one line.
+  return voicesFromLabels(segs);
+}
+// Whisper and WhisperX write one transcript as .json, .vtt, .srt and .txt side by side. Added together,
+// only the fullest copy is read (speakers and times first), so the meeting isn't imported twice. Files
+// that only share a name, with different words in them, are both kept.
+const COPY_RANK = { json: 5, vtt: 4, srt: 3, txt: 2, tsv: 1 };
+const plainWords = (segs) => segs.map((s) => s.text).join(" ").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+function sameWords(a, b) {
+  const [s, l] = a.length <= b.length ? [a, b] : [b, a];
+  if (!s || s.length < l.length * 0.85) return false;
+  if (s.length < 120) return s === l;
+  // Five stretches from across the shorter text; four of them in the longer is the same transcript.
+  let found = 0;
+  for (let i = 1; i <= 5; i++) {
+    const at = Math.floor((s.length - 24) * (i / 6));
+    if (l.includes(s.slice(at, at + 24))) found++;
+  }
+  return found >= 4;
+}
+function oneCopyEach(parts) {
+  const groups = new Map();
+  for (const p of parts) {
+    const mt = p.name.match(/^(.+)\.([a-z0-9]+)$/i);
+    const rank = mt ? COPY_RANK[mt[2].toLowerCase()] || 0 : 0;
+    if (!rank || !p.segs.length) continue;
+    const key = mt[1].toLowerCase();
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push({ p, rank, rich: (p.segs.some((s) => s.sp || s.v) ? 2 : 0) + (p.segs.some((s) => s.t > 0) ? 1 : 0) });
+  }
+  // Each copy left out, and the file read in its place.
+  const left = new Map();
+  for (const g of groups.values()) {
+    if (g.length < 2) continue;
+    g.sort((x, y) => y.rich - x.rich || y.rank - x.rank);
+    const kept = [];
+    for (const x of g) {
+      const words = plainWords(x.p.segs);
+      const same = kept.find((k) => sameWords(k.words, words));
+      if (same) left.set(x.p, same.p);
+      else kept.push({ p: x.p, words });
+    }
+  }
+  return left;
 }
 function reparseImport() {
   const imp = state.imp;
+  const parts = imp.files.map((f) => ({ name: f.name, segs: parseTranscript(f.text, f.name) }));
+  const left = oneCopyEach(parts);
+  const used = parts.filter((p) => !left.has(p));
+  if (imp.text.trim()) used.push({ name: "pasted text", segs: parseTranscript(imp.text, "pasted") });
+  // Each file numbers its unnamed speakers from 1, so each file's voices get their own block of numbers,
+  // as each listening start does: SPEAKER_00 in two files may well be two different people.
   const segs = [];
-  const sources = imp.files.map((f) => [f.text, f.name]);
-  if (imp.text.trim()) sources.push([imp.text, "pasted"]);
-  for (const [text, name] of sources) for (const sg of parseTranscript(text, name)) segs.push(sg);
+  const vOrd = new Map();
+  let base = 0;
+  for (const p of used) {
+    let top = 0;
+    for (const sg of p.segs) {
+      if (sg.v > 0) {
+        top = Math.max(top, sg.v);
+        sg.v += base;
+        if (!vOrd.has(sg.v)) vOrd.set(sg.v, vOrd.size + 1);
+      }
+      segs.push(sg);
+    }
+    if (top) base = Math.ceil((base + top + 1) / VOICE_STEP) * VOICE_STEP;
+  }
   imp.parsed = {
     segs,
     speakers: Array.from(new Set(segs.map((s) => s.sp).filter(Boolean))),
+    voices: vOrd.size,
+    vOrd,
+    used: used.map((p) => p.name),
+    left: parts.filter((p) => left.has(p)).map((p) => ({ name: p.name, as: left.get(p).name })),
     duration: segs.reduce((mx, s) => Math.max(mx, s.t || 0), 0),
     chars: segs.reduce((n, s) => n + s.text.length, 0),
     bytes: bytes(segs.map((s) => s.text).join("\n")),
@@ -3469,6 +3563,9 @@ function mediaHelp(imp) {
     h("ol", null,
       h("li", null, "AllKnowing on your Mac mini: open it from the Mac mini's own link and import the recording there. It's turned into text for you, free, with the voices told apart."),
       h("li", null, "Recordly, the desktop app (version 1.4.2 or later): right-click its icon in the taskbar or Dock, choose Transcribe a recording… and pick the file. It's transcribed on your own computer and saved as a .txt and an .srt next to the recording. Paste the text below or add the .srt."),
+      h("li", null, "WhisperX, if it's on your computer: in a terminal, in the recording's folder, run ",
+        h("code", { style: "user-select:all;overflow-wrap:anywhere" }, `whisperx "${imp.media[0]}" --model large-v3 --diarize --hf_token YOUR_TOKEN --output_format json`),
+        " with your own Hugging Face token, then add the .json it writes. It tells the voices apart, and the minutes put names to them. It picks one language from the first 30 seconds for the whole recording; the Mac mini's way picks it for each stretch, which suits meetings that mix languages."),
       h("li", null, "A Teams meeting that had transcription on: use “From a Teams meeting”."),
       h("li", null, "Phone apps that transcribe, such as Otter or 飞书妙记: export the transcript as text and add it here.")),
     h("button", { type: "button", class: "btn small ghost", style: "justify-self:start", onclick: () => { imp.media = []; renderImport(); } }, "Got it"));
@@ -3479,11 +3576,11 @@ function renderImport() {
   v.replaceChildren();
   if (!state.imp) state.imp = freshImport();
   const imp = state.imp;
-  const fileInput = h("input", { type: "file", multiple: true, accept: ".txt,.md,.srt,.vtt,.docx,.json,.csv,.log," + MEDIA_EXT.map((e) => "." + e).join(","), style: "display:none", onchange: (e) => { handleImportFiles(e.target.files); e.target.value = ""; } });
+  const fileInput = h("input", { type: "file", multiple: true, accept: ".txt,.md,.srt,.vtt,.tsv,.docx,.json,.csv,.log," + MEDIA_EXT.map((e) => "." + e).join(","), style: "display:none", onchange: (e) => { handleImportFiles(e.target.files); e.target.value = ""; } });
   const drop = h("div", { class: "drop" },
     h("p", null, h("strong", null, cap.transcribe ? "Drop a recording or a transcript here" : "Drop transcript files here")),
     cap.transcribe ? h("p", { class: "muted small-text" }, "A recording (.mp3, .m4a, .wav, .mp4 and most others) is turned into text for you.") : null,
-    h("p", { class: "muted small-text" }, `${cap.transcribe ? "Transcripts: " : ""}.txt, .srt, .vtt, .docx or .json. Exports from Teams, Zoom, Otter, 飞书妙记 and Whisper all work.`),
+    h("p", { class: "muted small-text" }, `${cap.transcribe ? "Transcripts: " : ""}.txt, .srt, .vtt, .docx or .json. Exports from Teams, Zoom, Otter, 飞书妙记, Whisper and WhisperX all work.`),
     h("div", { class: "row", style: "justify-content:center" },
       h("button", { type: "button", class: "btn", onclick: () => fileInput.click() }, "Choose files"),
       cap.mcp ? h("button", { type: "button", class: "btn", onclick: openTeamsPicker }, "From a Teams meeting") : null),
@@ -3664,12 +3761,20 @@ function renderImportPreview() {
   }
   box.append(h("div", { class: "stat-row" },
     h("span", { class: "stat" }, plural(p.segs.length, "line")),
-    h("span", { class: "stat" }, p.speakers.length ? plural(p.speakers.length, "speaker") : "No speaker names"),
+    p.speakers.length ? h("span", { class: "stat" }, plural(p.speakers.length, "speaker")) : null,
+    p.voices ? h("span", { class: "stat" }, plural(p.voices, "voice")) : null,
+    p.speakers.length || p.voices ? null : h("span", { class: "stat" }, "No speaker names"),
     p.duration ? h("span", { class: "stat" }, "about " + fmtDuration(p.duration)) : null,
     h("span", { class: "stat" }, `${Math.max(1, Math.round(p.chars / 1000))}k characters`)));
   if (p.speakers.length) box.append(h("p", { class: "muted small-text", style: "margin:0" }, "Speakers: " + p.speakers.slice(0, 12).join(", ")));
+  if (p.voices) box.append(h("p", { class: "muted small-text", style: "margin:0" }, `The file tells ${plural(p.voices, "voice")} apart without naming ${p.voices === 1 ? "it" : "them"}. The minutes will put names to them, and a tap on one changes it.`));
+  for (const as of new Set(p.left.map((x) => x.as))) {
+    const names = p.left.filter((x) => x.as === as).map((x) => x.name);
+    const list = names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}` : names[0];
+    box.append(h("p", { class: "muted small-text", style: "margin:0" }, `${list} ${names.length === 1 ? "is" : "are"} the same transcript as ${as}, so only ${as} is read.`));
+  }
   if (p.bytes > MINUTES_TRANSCRIPT_BYTES) box.append(h("div", { class: "banner" }, "This is a very long transcript. The minutes will cover the later part in full and may miss detail from the start."));
-  box.append(h("div", { class: "preview-lines" }, p.segs.slice(0, 40).map(segEl), p.segs.length > 40 ? h("p", { class: "muted small-text" }, `…and ${p.segs.length - 40} more lines`) : null));
+  box.append(h("div", { class: "preview-lines" }, p.segs.slice(0, 40).map((s) => segEl(s, p.vOrd)), p.segs.length > 40 ? h("p", { class: "muted small-text" }, `…and ${p.segs.length - 40} more lines`) : null));
   box.append(h("div", { class: "row" },
     h("button", { type: "button", class: "btn primary", onclick: () => doImport(true) }, "Import and write the minutes"),
     h("button", { type: "button", class: "btn", onclick: () => doImport(false) }, "Import only")));
@@ -3683,7 +3788,7 @@ async function doImport(writeMinutes) {
   const when = imp.when ? new Date(imp.when) : new Date();
   const startedAt = Number.isNaN(when.getTime()) ? Date.now() : when.getTime();
   const now = Date.now();
-  const names = imp.files.map((f) => f.name).concat(imp.text.trim() ? ["pasted text"] : []);
+  const names = p.used;
   const m = normalizeMeeting({
     id: uid(), mode: "meeting",
     title: imp.title.trim() || `Imported meeting ${new Date(startedAt).toLocaleDateString()}`,

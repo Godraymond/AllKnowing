@@ -50,6 +50,9 @@ jobs:
       - name: Check filing into Claude projects (the page's side)
         run: node assistant/check-filing.cjs
 
+      - name: Check imported transcripts (WhisperX's speakers become voices)
+        run: node assistant/check-import.cjs
+
       - name: Check the Mac mini's server
         run: node assistant/check-hub.cjs
 

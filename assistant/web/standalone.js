@@ -889,17 +889,17 @@ registerProcessor("ak-pcm", AkPcm);`;
 			return fail(
 				"not_granted",
 				isIOS()
-					? "The microphone is blocked for AllKnowing. Allow it when asked, or in Settings → Apps → Safari → Microphone, then tap Start."
-					: "The microphone is blocked for this page. Allow it from the padlock in the address bar, then tap Start.",
+					? "The microphone is blocked for AllKnowing. Allow it when asked, or in Settings → Apps → Safari → Microphone, then tap Resume listening."
+					: "The microphone is blocked for this page. Allow it from the padlock in the address bar, then tap Resume listening.",
 			);
 		if (name === "NotFoundError" || name === "OverconstrainedError")
 			return fail("unavailable", "No microphone was found on this device.");
 		if (name === "NotReadableError" || name === "AbortError")
 			return fail(
 				"upstream_error",
-				"Another app is using the microphone. Close it (or end the call), then tap Start.",
+				"Another app is using the microphone. Close it (or end the call), then tap Resume listening.",
 			);
-		return fail("upstream_error", "Couldn't open the microphone. Tap Start to try again.");
+		return fail("upstream_error", "Couldn't open the microphone. Tap Resume listening to try again.");
 	}
 	function speechConfig(r) {
 		const lang = String(r.opts.language || "").toLowerCase();
@@ -961,7 +961,7 @@ registerProcessor("ak-pcm", AkPcm);`;
 					reject(
 						fail(
 							"upstream_error",
-							"Couldn't connect to the speech service. Check the internet connection, then tap Start.",
+							"Couldn't connect to the speech service. Check the internet connection, then tap Resume listening.",
 						),
 					);
 				else openSocket(config, true).then(resolve, reject);
@@ -1308,7 +1308,7 @@ registerProcessor("ak-pcm", AkPcm);`;
 			}
 			throw e && e.code
 				? e
-				: fail("upstream_error", "Couldn't start listening. Tap Start to try again.");
+				: fail("upstream_error", "Couldn't start listening. Tap Resume listening to try again.");
 		}
 		r.startedAt = Date.now();
 		// If the microphone goes quiet on us (not just a silent room), say so instead of sitting there.
@@ -1448,18 +1448,18 @@ registerProcessor("ak-pcm", AkPcm);`;
 			return fail(
 				"not_granted",
 				isIOS()
-					? "Speech recognition is blocked for AllKnowing. Allow the microphone and speech recognition when asked, and check Dictation is on (Settings → General → Keyboard), then tap Start."
-					: "The microphone is blocked for this page. Allow it from the padlock in the address bar, then tap Start.",
+					? "Speech recognition is blocked for AllKnowing. Allow the microphone and speech recognition when asked, and check Dictation is on (Settings → General → Keyboard), then tap Resume listening."
+					: "The microphone is blocked for this page. Allow it from the padlock in the address bar, then tap Resume listening.",
 			);
 		if (err === "audio-capture") return fail("unavailable", "No microphone was found on this device.");
 		if (err === "network")
 			return fail(
 				"upstream_error",
-				"The browser's speech service couldn't be reached. Check the internet connection, then tap Start.",
+				"The browser's speech service couldn't be reached. Check the internet connection, then tap Resume listening.",
 			);
 		if (err === "language-not-supported")
 			return fail("unavailable", "This browser can't listen in that language. Pick another in the list.");
-		return fail("upstream_error", "Couldn't start listening. Tap Start to try again.");
+		return fail("upstream_error", "Couldn't start listening. Tap Resume listening to try again.");
 	}
 	const CJK = /[\u3000-\u9fff\uac00-\ud7af\uff00-\uffef]/;
 	// Phrases come without the space between them; Chinese, Japanese and Korean want none.

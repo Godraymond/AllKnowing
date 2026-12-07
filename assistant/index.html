@@ -77,7 +77,13 @@ svg { flex: none; }
 .nav button[aria-current="page"] { background: var(--accent-soft); color: var(--accent); }
 .nav button:disabled { opacity: .4; cursor: default; }
 .current { margin-left: auto; display: flex; align-items: center; gap: 8px; min-width: 0; }
-.current-title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 34ch; }
+.current-title { font: inherit; font-weight: 600; color: inherit; background: none; border: 0; border-radius: 6px; padding: 2px 4px; text-align: left; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 34ch; min-width: 0; }
+.current-title:hover { background: var(--surface-2); }
+/* The meeting's name on the Minutes screen: a heading you can click into and type. */
+.name-edit { cursor: text; border: 1px solid transparent; border-radius: 8px; padding: 1px 6px; margin: 0 0 0 -7px; overflow-wrap: anywhere; outline: none; }
+.name-edit:hover { border-color: var(--line); }
+.name-edit:focus { border-color: var(--accent); background: var(--surface); }
+.name-edit:empty::before { content: attr(data-placeholder); color: var(--muted); }
 
 /* building blocks */
 main { padding: 20px; max-width: 1480px; margin: 0 auto; }
@@ -1057,9 +1063,86 @@ function renderCurrentBox() {
   if (!m) return;
   box.append(
     h("span", { class: "mode-badge", title: m.project ? `Project: ${m.project.name}` : "" }, m.project ? m.project.name : "Meeting"),
-    h("span", { class: "current-title", title: titleOf(m) }, titleOf(m)),
+    h("button", { type: "button", class: "current-title", title: `${titleOf(m)} (click to rename)`, onclick: () => askMeetingName(m) }, titleOf(m)),
   );
   if (isListening()) box.append(h("span", { class: "pill on" }, h("span", { class: "dot" }), "Listening"));
+}
+
+/* ---------- the meeting's name ---------- */
+// One line of at most 160 characters, whatever was typed or pasted.
+const cleanTitle = (s) => String(s || "").replace(/\s+/g, " ").trim().slice(0, 160);
+// A new name, from the Minutes heading or the top bar: the meeting and Home's list straight away, then its
+// follow-ups and what's waiting to be filed. A blank, or the name it already has, changes nothing.
+async function renameMeeting(m, name) {
+  const title = cleanTitle(name);
+  if (!m || !title || title === m.title) return false;
+  m.title = title;
+  if (state.cur === m) {
+    renderCurrentBox();
+    const f = $("#pTitle");
+    if (f && document.activeElement !== f) f.value = title;
+    for (const el of document.querySelectorAll(".name-edit")) if (document.activeElement !== el) el.textContent = title;
+  }
+  await saveMeeting(m);
+  await nameEverywhere(m);
+  return true;
+}
+// The name the meeting has now, on its follow-ups and on what's waiting to be filed into its Claude project.
+// Follow-ups added by hand, with no meeting name on them, are left as they are.
+async function nameEverywhere(m) {
+  const title = titleOf(m);
+  for (const t of state.todos.filter((x) => x.meetingId === m.id && x.meetingTitle && x.meetingTitle !== title)) await saveTodo({ ...t, meetingTitle: title });
+  await refileName(m);
+}
+// The name as a heading you type into: Enter or clicking away keeps it, Esc goes back. Chinese input's
+// Enter (choosing characters) doesn't count.
+function nameHeading(m) {
+  const el = h("h1", { class: "name-edit", style: "font-size:24px", contenteditable: "plaintext-only", spellcheck: "false", title: "Click to rename", "data-placeholder": "Untitled meeting" }, m.title);
+  if (el.contentEditable !== "plaintext-only") el.contentEditable = "true";
+  el.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); el.blur(); }
+    else if (e.key === "Escape") { e.preventDefault(); el.textContent = m.title; el.blur(); }
+  });
+  el.addEventListener("paste", (e) => {
+    e.preventDefault();
+    document.execCommand("insertText", false, cleanTitle(e.clipboardData ? e.clipboardData.getData("text/plain") : ""));
+  });
+  el.addEventListener("blur", () => {
+    if (state.redrawingName) return;
+    const title = cleanTitle(el.textContent);
+    if (!title || title === m.title) { el.textContent = m.title; return; }
+    el.textContent = title;
+    renameMeeting(m, title);
+  });
+  return el;
+}
+// A redraw while the name is being typed keeps what was typed, with the cursor at its end.
+function typedName() {
+  const a = document.activeElement;
+  return a && a.classList && a.classList.contains("name-edit") ? a.textContent : null;
+}
+function keepTyping(text, root) {
+  const el = text === null ? null : root.querySelector(".name-edit");
+  if (!el) return;
+  el.textContent = text;
+  el.focus();
+  const r = document.createRange();
+  r.selectNodeContents(el);
+  r.collapse(false);
+  const s = window.getSelection();
+  s.removeAllRanges();
+  s.addRange(r);
+}
+// From the top bar, on any screen.
+function askMeetingName(m) {
+  const input = h("input", { class: "inp", value: m.title, placeholder: "e.g. Pricing call with Samsung team", "aria-label": "Meeting name", maxlength: "160" });
+  const save = () => { const name = input.value; box.close(); renameMeeting(m, name); };
+  const box = modal("Rename this meeting", input, [
+    h("button", { type: "button", class: "btn", onclick: () => box.close() }, "Cancel"),
+    h("button", { type: "button", class: "btn primary", onclick: save }, "Save"),
+  ]);
+  input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); save(); } });
+  input.select();
 }
 
 /* ---------- empty states and shared bits ---------- */
@@ -1239,7 +1322,8 @@ function meetingForm(m) {
   return h("div", { class: "card form" },
     h("div", { class: "card-head" }, h("h2", null, "Meeting background"),
       cap.mcp ? h("button", { type: "button", class: "btn small", onclick: openCalendarPicker }, "Fill from Outlook calendar") : null),
-    h("div", { class: "field" }, h("label", { for: "pTitle" }, "Meeting"), bindField(h("input", { id: "pTitle", value: m.title, placeholder: "e.g. Pricing call with Samsung team" }), (val) => { m.title = val; renderCurrentBox(); })),
+    // Saved as it's typed; when the box is left, the follow-ups and what's waiting to be filed take the name too.
+    h("div", { class: "field" }, h("label", { for: "pTitle" }, "Meeting"), bindField(h("input", { id: "pTitle", value: m.title, maxlength: "160", placeholder: "e.g. Pricing call with Samsung team", onchange: () => { m.title = cleanTitle(m.title); saveMeeting(m).then(() => nameEverywhere(m)); } }), (val) => { m.title = val; renderCurrentBox(); })),
     h("div", { class: "two" },
       h("div", { class: "field" }, h("label", { for: "pWhen" }, "When and where"), bindField(h("input", { id: "pWhen", value: p.when, placeholder: "Mon 10am, Level 45 / Teams" }), (val) => { p.when = val; })),
       h("div", { class: "field" }, h("label", { for: "pLang" }, "Language"), selectEl("pLang", MEETING_LANGS, p.lang, (val) => { p.lang = val; state.dirtyMeeting = true; }))),
@@ -2488,6 +2572,19 @@ async function dropFiling(id) {
     await serial(ref.path, () => ref.delete());
   } catch (e) { dbErr(e); }
 }
+// After a rename: what's waiting to be filed gets the new name. Until the meeting's first filing its folder
+// follows the name; once filed it stays where it is, so the meeting isn't filed twice (nor if that can't be told).
+async function refileName(m) {
+  if (!canQueue() || !m || !m.minutes || !m.project) return;
+  let filed = true;
+  try { filed = (await P.filedCol.doc(m.id).get()).exists; } catch { /* can't tell: the folder stays */ }
+  if (!filed && m.folder) {
+    const was = m.folder;
+    m.folder = "";
+    if (folderFor(m) !== was) await saveMeeting(m, true);
+  }
+  await queueFiling(m);
+}
 // Where the meeting is, as far as filing goes, in a line for the minutes screen.
 async function filingStatus(m) {
   if (!m.project) return "";
@@ -2644,7 +2741,7 @@ function renderTranscribing(v, m) {
   const [text, kind] = cap.transcribe ? jobLine(st) : ["This recording is being turned into text by AllKnowing on your Mac mini. Open the meeting there to see it.", ""];
   v.append(h("div", { class: "card stack" },
     h("div", null,
-      h("h1", { style: "font-size:24px" }, titleOf(m)),
+      nameHeading(m),
       h("p", { class: "muted", style: "margin:4px 0 0" }, [fmtDate(m.startedAt || m.createdAt), m.recSeconds ? fmtDuration(m.recSeconds) : "", m.sourceName ? `from ${m.sourceName}` : ""].filter(Boolean).join(" · "))),
     h("p", { id: "jobStatus", class: `status-line ${kind}`, style: "margin:0;font-size:15px", role: "status" }, text),
     cap.transcribe && !failed ? h("p", { class: "muted small-text", style: "margin:0" }, `${obj(m.job).way === "local" || (st && st.engine === "local") ? "The Mac mini's own models are free but not fast, so this takes a while." : "This can take a few minutes."} You can close AllKnowing meanwhile: your Mac mini carries on, and the transcript is here when you open this meeting again.${obj(m.job).minutes ? " Then the minutes get written." : ""}`) : null,
@@ -2782,7 +2879,14 @@ function confirmStopJob(m, failed) {
 }
 function renderAfter() {
   const v = $("#view-after");
+  const typing = typedName();
+  state.redrawingName = true;
   v.replaceChildren();
+  state.redrawingName = false;
+  drawAfter(v);
+  keepTyping(typing, v);
+}
+function drawAfter(v) {
   const m = state.cur;
   if (!m) { v.append(emptyView("Minutes appear here after a meeting.")); return; }
   if (m.status === "transcribing") { renderTranscribing(v, m); return; }
@@ -2790,7 +2894,7 @@ function renderAfter() {
   const dur = m.startedAt ? fmtDuration(((m.endedAt || Date.now()) - m.startedAt) / 1000) : "";
   v.append(h("div", { class: "card", style: "margin-bottom:16px" },
     h("div", { class: "row space" },
-      h("div", null, h("h1", { style: "font-size:24px" }, titleOf(m)), h("p", { class: "muted", style: "margin:4px 0 0" }, [fmtDate(m.startedAt || m.createdAt), dur, plural(m.segs.length, "transcript line"), m.transcribed ? `transcribed from ${m.sourceName || "a recording"}${m.transcribed.by === "Mac mini" ? " on your Mac mini" : ""}` : m.source === "import" ? `imported from ${m.sourceName || "a transcript"}` : ""].filter(Boolean).join(" · "))),
+      h("div", { style: "min-width:0;flex:1 1 280px" }, nameHeading(m), h("p", { class: "muted", style: "margin:4px 0 0" }, [fmtDate(m.startedAt || m.createdAt), dur, plural(m.segs.length, "transcript line"), m.transcribed ? `transcribed from ${m.sourceName || "a recording"}${m.transcribed.by === "Mac mini" ? " on your Mac mini" : ""}` : m.source === "import" ? `imported from ${m.sourceName || "a transcript"}` : ""].filter(Boolean).join(" · "))),
       h("div", { class: "row" },
         h("button", { type: "button", class: "btn primary", id: "minBtn", onclick: generateMinutes }, n ? "Rewrite minutes" : "Write the minutes"),
         n ? h("button", { type: "button", class: "btn", onclick: () => saveFile(`${safeName(titleOf(m))} - minutes.md`, minutesMarkdown(m)) }, "Download") : null,

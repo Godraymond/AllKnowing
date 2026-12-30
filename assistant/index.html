@@ -2368,11 +2368,12 @@ const recSilent = () => rec.state === "on" && rec.zeroSince > 0 && Date.now() - 
 function recWatch() {
   if (rec.state !== "on" || !rec.take) return;
   const now = Date.now();
-  if (state.dictState === "listening") { rec.idleSince = 0; return; }
-  if (!rec.idleSince) rec.idleSince = now;
-  if (now - rec.idleSince > REC_IDLE_MS || now - rec.take.startedAt > REC_MAX_MS) {
+  if (state.dictState === "listening") rec.idleSince = 0;
+  else if (!rec.idleSince) rec.idleSince = now;
+  const idle = rec.idleSince && now - rec.idleSince > REC_IDLE_MS;
+  if (idle || now - rec.take.startedAt > REC_MAX_MS) {
     recStop();
-    if (state.cur) addEvent(state.cur, "Backup recording stopped: listening had been off for half an hour");
+    if (state.cur) addEvent(state.cur, idle ? "Backup recording stopped: listening had been off for half an hour" : "Backup recording stopped: it had run for six hours");
   }
 }
 setInterval(recWatch, 30000);
@@ -2383,7 +2384,12 @@ function renderRecUI() {
   el.className = "pill rec";
   el.hidden = false;
   el.onclick = null;
+  el.onkeydown = null;
+  el.removeAttribute("role");
+  el.removeAttribute("tabindex");
   el.title = "";
+  // A pill that does something is a button, for the keyboard too.
+  const press = (fn) => { el.onclick = fn; el.setAttribute("role", "button"); el.setAttribute("tabindex", "0"); el.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); fn(); } }; };
   const m = state.cur;
   if (!recCan() || state.settings.backup === false || !m || m.noAudio || m.status === "transcribing") { el.hidden = true; return; }
   if (rec.state === "on") {
@@ -2399,12 +2405,12 @@ function renderRecUI() {
     el.className = "pill rec warn click";
     el.title = rec.note;
     el.append(h("span", { class: "dot" }), micReady() ? "Backup stopped. Click to restart" : "No backup. Click to set up");
-    el.onclick = () => { if (micReady()) { rec.state = "off"; soundReady(); recStart(state.cur); } else openDeviceCheck(); };
+    press(() => { if (rec.state !== "failed") return; if (micReady()) { rec.state = "off"; soundReady(); recStart(state.cur); } else openDeviceCheck(); });
   } else if (!micReady()) {
     el.className = "pill rec click";
     el.title = "Keep the sound on this device as well, so nothing is lost if listening drops out.";
     el.append(h("span", { class: "dot" }), "Set up backup recording");
-    el.onclick = () => openDeviceCheck();
+    press(() => openDeviceCheck());
   } else {
     el.title = "The sound will be kept on this device while it listens.";
     el.append(h("span", { class: "dot" }), "Backup ready");
@@ -2789,8 +2795,10 @@ function calTick() {
   calLoad();
   const ev = calDue();
   if (!ev) return;
-  // Already listening as it starts: that is this meeting, or the one being recorded matters more.
-  if (isListening() || (state.cur && state.cur.event === evKey(ev) && state.cur.startedAt)) { calMark(ev); return; }
+  // Already listening as it starts (or it dropped a moment ago, or the open meeting is under way): that
+  // is this meeting, or the one being recorded matters more.
+  const m = state.cur;
+  if (isListening() || state.drop || (m && m.startedAt && !m.endedAt && (m.event === evKey(ev) || Date.now() - (m.updatedAt || 0) < 20 * 60000))) { calMark(ev); return; }
   if (state.check || document.querySelector(".overlay") || !cap.dict || cap.dict.unavailable) return;
   calAsk(ev);
 }

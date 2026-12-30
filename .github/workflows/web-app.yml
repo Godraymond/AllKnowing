@@ -53,6 +53,9 @@ jobs:
       - name: Check imported transcripts (WhisperX's speakers become voices)
         run: node assistant/check-import.cjs
 
+      - name: Check dropped listening, gaps and the calendar prompt's pieces
+        run: node assistant/check-capture.cjs
+
       - name: Check the Mac mini's server
         run: node assistant/check-hub.cjs
 

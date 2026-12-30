@@ -33,7 +33,7 @@ Tailscale is free for personal use. It's a private network between your own devi
 ## Set it up (once)
 
 1. **Node.js on the Mac mini.** In Terminal, `node -v` should say v18 or later. If not, install the LTS version from https://nodejs.org.
-2. **Tailscale** (for listening on phones and other computers). On the Mac mini, install Tailscale from the Mac App Store and sign in. At https://login.tailscale.com/admin/dns switch on **MagicDNS** and **HTTPS Certificates**. Install Tailscale on each iPhone and computer you'll listen on, signed in to the same account. You can skip this and add it later; run the installer again afterwards.
+2. **Tailscale** (for listening on phones and other computers). On the Mac mini, install Tailscale (https://tailscale.com/download, which Tailscale recommends, or the Mac App Store; either works) and sign in. At https://login.tailscale.com/admin/dns switch on **MagicDNS** and **HTTPS Certificates**. Install Tailscale on each iPhone and computer you'll listen on, signed in to the same account. You can skip this and add it later; run the installer again afterwards.
 3. **Install.** In Terminal on the Mac mini:
 
    ```

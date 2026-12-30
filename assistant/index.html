@@ -88,7 +88,7 @@ svg { flex: none; }
 
 /* building blocks */
 main { padding: 20px; max-width: 1480px; margin: 0 auto; }
-.view[hidden] { display: none !important; }
+.view[hidden], [hidden] { display: none !important; }
 .stack { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
 .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .row.space { justify-content: space-between; }
@@ -168,6 +168,18 @@ main { padding: 20px; max-width: 1480px; margin: 0 auto; }
 .live-bar .spacer { flex: 1; }
 .pill { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; font-size: 13px; font-weight: 700; background: var(--surface-2); color: var(--muted); white-space: nowrap; }
 .pill .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+.pill.rec.on { background: color-mix(in srgb, var(--good) 14%, transparent); color: var(--good); }
+.pill.rec.warn { background: color-mix(in srgb, var(--warn) 16%, transparent); color: var(--warn); }
+.pill.rec.click { cursor: pointer; text-decoration: underline dotted; text-underline-offset: 3px; }
+.pill .meter { display: inline-block; width: 34px; height: 5px; border-radius: 3px; background: color-mix(in srgb, currentColor 22%, transparent); overflow: hidden; }
+.pill .meter span { display: block; height: 100%; background: currentColor; transition: width .2s; }
+.chk-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.chk { display: grid; grid-template-columns: 22px 1fr; gap: 6px; font-size: 14.5px; line-height: 1.4; }
+.chk-mark { font-weight: 800; color: var(--muted); }
+.chk.ok .chk-mark { color: var(--good); }
+.chk.bad .chk-mark { color: var(--bad); }
+.chk.busy .chk-mark { color: var(--accent); }
+.chk-said { color: var(--muted); }
 .pill.on { background: color-mix(in srgb, var(--live) 15%, transparent); color: var(--live); }
 .pill.on .dot { animation: pulse 1.4s ease-in-out infinite; }
 @keyframes pulse { 50% { opacity: .25; } }
@@ -557,7 +569,7 @@ const minutesShape = (zh, voices = false) => `{
 const state = {
   route: "home",
   booted: false,
-  settings: { myName: "", aiLang: "match", liveTier: "default", auto: true, autoEvery: 60, dictLang: "", zhMinutes: true, dropSound: true },
+  settings: { myName: "", aiLang: "match", liveTier: "default", auto: true, autoEvery: 60, dictLang: "", zhMinutes: true, dropSound: true, backup: true, keepAudioDays: 30, calPrompt: true },
   meetings: [],
   todos: [],
   // The Claude projects that file meetings (written by their filing runs): { key, name, about, schedule, lastFiledAt }
@@ -592,7 +604,12 @@ const state = {
   listenNote: "",
   // Listening that stopped by itself and isn't back yet: { at, reason, auto, i (its place in m.drops), here }
   drop: null,
+  // The device check, while it runs: listening's words and state go to it, not to a meeting.
+  check: null,
   wasListening: false,
+  // When this stretch of listening began, and whether a fresh one is being started in its place.
+  listenSince: 0,
+  renewing: false,
   resumeTriedAt: 0,
   prepImages: [],
   imagesOK: false,
@@ -608,11 +625,11 @@ function toast(msg, kind = "info", ms = 4500) {
   $("#toasts").append(t);
   setTimeout(() => t.remove(), ms);
 }
-function modal(title, body, actions) {
+function modal(title, body, actions, onClose) {
   const prevFocus = document.activeElement;
   const box = h("div", { class: "modal", role: "dialog", "aria-modal": "true", "aria-label": title }, h("h2", null, title), body, h("div", { class: "modal-actions" }, actions));
   const overlay = h("div", { class: "overlay" }, box);
-  const close = () => { overlay.remove(); document.removeEventListener("keydown", onKey); if (prevFocus && prevFocus.focus) prevFocus.focus(); };
+  const close = () => { if (!overlay.isConnected) return; overlay.remove(); document.removeEventListener("keydown", onKey); if (prevFocus && prevFocus.focus) prevFocus.focus(); if (onClose) onClose(); };
   const onKey = (e) => { if (e.key === "Escape") close(); };
   overlay.addEventListener("mousedown", (e) => { if (e.target === overlay) close(); });
   document.addEventListener("keydown", onKey);
@@ -805,6 +822,7 @@ async function loadMeeting(id) {
   return normalizeMeeting(m);
 }
 async function deleteMeeting(id) {
+  recTakesOf(id).then(recDelete).catch(() => null);
   if (cap.transcribe) {
     try {
       const saved = state.cur && state.cur.id === id ? state.cur : P.mode === "db" ? obj((await P.mtgCol.doc(id).get()).data()) : obj(P.local.meetings[id]);
@@ -1016,6 +1034,7 @@ function resetLiveRuntime() {
   state.aiStatus = null;
   alarmStop();
   state.wasListening = false;
+  if (rec.state !== "off") { rec.state = "off"; recStop(); }
   state.drop = openDrop(m);
   renderDropBar();
 }
@@ -1282,9 +1301,10 @@ function renderHome() {
   const host = window.claude && typeof window.claude.homeCard === "function" ? window.claude.homeCard() : null;
   const hostFirst = !!(host && window.claude.notice);
   const right = h("div", { class: "stack" }, hostFirst ? null : host, fu, settings);
-  const left = h("div", { class: "stack" }, hostFirst ? host : null, recent);
+  const left = h("div", { class: "stack" }, hostFirst ? host : null, h("div", { class: "card", id: "comingUp", hidden: "" }), recent);
   if (state.listsLoaded && !state.meetings.length) left.append(h("div", { class: "card" }, renderVisual(EXAMPLE_VISUAL, "Example of a live visual summary")));
   v.append(h("div", { class: "home-grid" }, left, right));
+  renderComingUp();
 }
 function confirmDelete(m) {
   const md2 = modal("Delete this?", h("p", null, `“${m.title || "Untitled"}” and its transcript will be deleted. Follow-ups already created stay${m.project && canFile() ? ", and so does a copy already filed in a Claude project" : ""}.`), [
@@ -1307,7 +1327,9 @@ function renderSettingsCard() {
         h("div", { class: "field" }, h("label", { for: "setTier" }, "Live updates"), selectEl("setTier", [["default", "Thorough (better reads)"], ["quick", "Fast (lighter on usage)"]], s.liveTier, set("liveTier"))),
         h("div", { class: "field" }, h("label", { for: "setEvery" }, "Auto-update at most every"), selectEl("setEvery", [["30", "30 seconds"], ["45", "45 seconds"], ["60", "1 minute"], ["120", "2 minutes"], ["300", "5 minutes"]], String(s.autoEvery), (v2) => set("autoEvery")(Number(v2))))),
       h("label", { class: "check" }, h("input", { type: "checkbox", checked: s.zhMinutes !== false, onchange: (e) => set("zhMinutes")(e.target.checked) }), "Add a 繁體中文 version to meeting minutes"),
-      h("label", { class: "check" }, h("input", { type: "checkbox", id: "setDropSound", checked: s.dropSound !== false, onchange: (e) => set("dropSound")(e.target.checked) }), "Sound an alert when listening stops by itself"),
+      h("label", { class: "check" }, h("input", { type: "checkbox", id: "setDropSound", checked: s.dropSound !== false, onchange: (e) => set("dropSound")(e.target.checked) }), "Play a sound when listening stops by itself, and when a calendar meeting starts"),
+      cap.mcp ? h("label", { class: "check" }, h("input", { type: "checkbox", id: "setCal", checked: s.calPrompt !== false, onchange: (e) => { set("calPrompt")(e.target.checked); if (e.target.checked) calLoad(true); else renderComingUp(); } }), "Ask to record when a meeting in my Outlook calendar starts") : null,
+      backupField(),
       filingField(),
       notesField()));
 }
@@ -1511,6 +1533,7 @@ function fillFromEvent(ev) {
   if (att) m.prep.attendees = att;
   const summary = typeof ev.summary === "string" ? ev.summary : typeof ev.bodyPreview === "string" ? ev.bodyPreview : "";
   if (summary && !m.prep.background.includes(summary)) m.prep.background = (m.prep.background ? m.prep.background + "\n\n" : "") + "From the invite: " + summary;
+  m.event = evKey(ev);
   state.dirtyMeeting = true;
   renderCurrentBox();
   renderPrep();
@@ -1932,6 +1955,7 @@ function bindDictation() {
   const voices = hearsVoices(d);
   try {
     d.onPartial(({ text, voice }) => {
+      if (state.check) return;
       if (text) {
         state.lastHeardAt = Date.now();
         if (voices) noteVoice(voiceId(voice));
@@ -1939,9 +1963,9 @@ function bindDictation() {
       state.partial = text || "";
       renderPartial();
     });
-    d.onFinal(({ text, voice }) => (voices ? onFinalText(text, voice) : onFinalText(text)));
+    d.onFinal(({ text, voice }) => { if (state.check) state.check.onHeard(text); else if (voices) onFinalText(text, voice); else onFinalText(text); });
     // The web app's listeners word their own messages; claude.ai's leaves that to the page.
-    d.onState(({ state: s, reason, userMessage }) => onDictState(s, reason, voices || d.via ? userMessage : ""));
+    d.onState(({ state: s, reason, userMessage }) => { if (state.check) state.check.onDict(s, reason); else onDictState(s, reason, voices || d.via ? userMessage : ""); });
   } catch (e) { console.warn(e); }
 }
 const LISTEN_MSG = {
@@ -1965,12 +1989,17 @@ function onDictState(s, reason, message) {
     // It was listening and stopped for a reason that wasn't this page's own Stop: put that on record.
     if (state.wasListening && reason !== "stopped") noteDrop(reason || "upstream_error");
     if (reason === "stopped") beatStop();
+    // The backup recording stops with a stop someone chose, and carries on through one nobody did.
+    if (reason === "stopped" ? !state.renewing : reason && !dropIsAuto(reason)) recStop();
     state.wasListening = false;
+    state.listenSince = 0;
     flushSaves();
   } else if (s === "listening") {
     state.listenNote = "";
     state.lastHeardAt = 0;
     state.wasListening = true;
+    state.listenSince = Date.now();
+    state.renewing = false;
     noteBack();
     beat();
   }
@@ -2036,6 +2065,7 @@ function addEvent(m, text, more) {
   const at = (more && more.at) || Date.now();
   const seg = { id: uid(), t: Math.max(0, (at - (m.startedAt || at)) / 1000), sp: "", text, kind: "event" };
   if (more && more.gap) seg.gap = more.gap;
+  if (more && more.rec) seg.rec = 1;
   m.segs.push(seg);
   if (m === state.cur) { markSegDirty(m.segs.length - 1); state.openSegId = null; renderSegUpdate(seg); }
   return seg;
@@ -2066,9 +2096,10 @@ function noteBack() {
   alarmStop();
   if (!m || !d) return;
   const now = Date.now();
-  const rec = arr(m.drops, 300)[d.i];
-  if (rec && !rec.back) rec.back = now;
-  addEvent(m, `Listening again after ${spanWords(now - d.at)}. Nothing was heard in between.`, { gap: [d.at, now] });
+  const row = arr(m.drops, 300)[d.i];
+  if (row && !row.back) row.back = now;
+  const kept = rec.state === "on" && rec.take && rec.take.meetingId === m.id && rec.take.startedAt <= d.at + 1500;
+  addEvent(m, `Listening again after ${spanWords(now - d.at)}. Nothing was heard in between${kept ? ", but the backup recording on this device has it" : ""}.`, { gap: [d.at, now], rec: kept });
   state.drop = null;
   state.dirtyMeeting = true;
 }
@@ -2105,12 +2136,13 @@ function soundReady() {
     if (soundCtx.state === "suspended") soundCtx.resume().catch(() => null);
   } catch { /* no sound here: the bar still says it */ }
 }
-function chime() {
+function chime(kind) {
   const ac = soundCtx;
   if (!ac || ac.state !== "running" || state.settings.dropSound === false) return false;
   try {
     const t0 = ac.currentTime + 0.03;
-    for (const [freq, at] of [[784, 0], [523, 0.2], [784, 0.62], [523, 0.82]]) {
+    // Falling, twice: it stopped. Rising, once: a meeting is starting.
+    for (const [freq, at] of kind === "soft" ? [[523, 0], [784, 0.2]] : [[784, 0], [523, 0.2], [784, 0.62], [523, 0.82]]) {
       const osc = ac.createOscillator(), gain = ac.createGain();
       osc.type = "sine";
       osc.frequency.value = freq;
@@ -2134,39 +2166,717 @@ function alarmStart() {
 function alarmStop() { clearInterval(alarmId); alarmId = null; }
 // Fresh enough that the meeting is surely still going, so a click on the Live screen should carry on.
 const dropArmed = () => !!(state.drop && state.drop.auto && state.drop.here && cap.dict && state.cur && !state.cur.endedAt && Date.now() - state.drop.at < DROP_ARM_MS);
+// claude.ai listens for 60 minutes at a time. Five minutes before that, a click starts a fresh hour without
+// a break: stop and start in the same click (start waits for the stop to finish). If it isn't listening
+// again a few seconds later, that is a stop like any other, and is said as one.
+const RENEW_AFTER_MS = 55 * 60000;
+const renewDue = () => !!(cap.dict && !cap.dict.via && !state.check && state.dictState === "listening" && state.listenSince && Date.now() - state.listenSince > RENEW_AFTER_MS);
+function renewListening() {
+  state.renewing = true;
+  state.listenSince = 0;
+  try { cap.dict.stop().catch(() => null); } catch { /* the check below says so */ }
+  startListening();
+  setTimeout(() => {
+    if (!state.renewing) return;
+    state.renewing = false;
+    if (state.dictState === "idle" && state.cur && !state.drop) { noteDrop("time_limit"); renderListenUI(); }
+  }, 8000);
+}
 function renderDropBar() {
   const box = $("#dropBar");
   if (!box) return;
   box.replaceChildren();
   const d = state.drop, m = state.cur;
-  if (!d || !m || isListening() || Date.now() - d.at > DROP_SHOW_MS) return;
+  if (!m) return;
+  if (renewDue()) {
+    box.append(h("div", { class: "dropbar soft", role: "status", "data-noresume": "" },
+      h("span", null, `Listening has run for ${Math.round((Date.now() - state.listenSince) / 60000)} minutes, and claude.ai stops it at 60.${state.route === "live" ? " Click anywhere on this screen to carry on without a break." : ""}`),
+      h("span", { class: "row" }, h("button", { type: "button", class: "btn small", id: "renewBtn", onclick: () => { if (renewDue()) renewListening(); } }, "Carry on"))));
+    return;
+  }
+  if (!d || isListening() || Date.now() - d.at > DROP_SHOW_MS) return;
   const how = dropArmed() && state.route === "live" ? " Click anywhere on this screen, or press a key, to carry on." : "";
   box.append(h("div", { class: "dropbar" + (d.auto ? "" : " soft"), role: "alert", "data-noresume": "" },
-    h("span", null, `Not listening since ${clockTime(d.at)}: ${dropWhy(d.reason)}.${how}`),
+    h("span", null, `Not listening since ${clockTime(d.at)}: ${dropWhy(d.reason)}.${rec.state === "on" ? " The backup recording is still running." : ""}${how}`),
     h("span", { class: "row" },
       // Straight from the click, with nothing awaited before it: listening only starts that way.
       cap.dict ? h("button", { type: "button", class: "btn small", id: "dropResume", onclick: () => { if (state.route !== "live") go("live"); startListening(); } }, "Resume listening") : null,
       h("button", { type: "button", class: "btn small ghost", onclick: endMeeting }, "Meeting's over"))));
 }
-// Any click or key press on the Live screen starts listening again after a stop nobody chose.
+// Any click or key press on the Live screen starts listening again after a stop nobody chose, and
+// starts a fresh hour when one is nearly up.
 function resumeFromGesture(e) {
-  if (!e.isTrusted || state.route !== "live" || !dropArmed() || isListening()) return;
-  if (Date.now() - state.resumeTriedAt < 4000) return;
+  if (!e.isTrusted || state.route !== "live" || state.check) return;
   if (e.type === "keydown" && /^(Escape|Tab|Shift|Control|Alt|Meta|CapsLock)$/.test(e.key)) return;
   const t = e.target;
   if (t && t.closest && t.closest("[data-noresume], #listenBtn, .topbar .nav")) return;
+  if (renewDue()) { renewListening(); return; }
+  if (!dropArmed() || isListening() || Date.now() - state.resumeTriedAt < 4000) return;
   startListening();
 }
 document.addEventListener("click", resumeFromGesture, true);
 document.addEventListener("keydown", resumeFromGesture, true);
 // The bar's own wording changes with time (a stop gets too old for a click to carry on).
-setInterval(() => { if (state.drop) renderDropBar(); }, 60000);
+setInterval(renderDropBar, 20000);
 
+/* ---------- the backup recording ----------
+   claude.ai's listening hands the page words, never the sound, and it stops when its window is hidden.
+   With the microphone the page records the sound itself, right through the meeting, so a stretch that
+   listening missed can still be played or downloaded. The sound stays on this device, in this browser's
+   own storage (IndexedDB: takes, and their chunks as they arrive, so a page that dies keeps what it had),
+   never in claude.ai's store, and is deleted after the time set in Settings. A take is one run of the
+   recorder; a meeting has one, or more if recording was stopped and started or the page reloaded. Only
+   inside claude.ai for now: the web app's own listeners already hold the microphone. */
+const REC_DB = "allknowing-recordings", REC_SLICE_MS = 5000, REC_IDLE_MS = 30 * 60000, REC_MAX_MS = 6 * 3600000;
+const REC_AUDIO = { audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: true, channelCount: 1 } };
+const KEEP_DAYS = [["7", "7 days"], ["30", "30 days"], ["90", "90 days"], ["0", "Until I delete them"]];
+const rec = { state: "off", note: "", take: null, mr: null, stream: null, peak: 0, zeroSince: 0, meter: null, meterId: null, dbP: null, idleSince: 0 };
+const recCan = () => !!(window.claude && !window.claude.standalone && navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.MediaRecorder && window.indexedDB);
+const micReady = () => safeLocalGet("mic") === "ok";
+const recWanted = () => recCan() && state.settings.backup !== false && micReady();
+const keepDays = () => { const n = Number(state.settings.keepAudioDays); return n === 0 || n === 7 || n === 90 ? n : 30; };
+const keepSaid = () => (keepDays() ? `for ${keepDays()} days` : "until you delete it");
+const stopTracks = (stream) => { try { if (stream) for (const t of stream.getTracks()) t.stop(); } catch { /* already stopped */ } };
+function micSaid(e) {
+  const name = (e && e.name) || "";
+  if (name === "NotFoundError" || name === "OverconstrainedError") return "No microphone was found on this computer.";
+  if (name === "NotReadableError" || name === "AbortError") return "The microphone is there but couldn't be opened. Something else may be holding it.";
+  if (name === "NotAllowedError" || name === "SecurityError") return "The microphone isn't allowed for AllKnowing in this window.";
+  return "The microphone couldn't be opened.";
+}
+function recDb() {
+  if (!rec.dbP) {
+    rec.dbP = new Promise((resolve, reject) => {
+      const req = indexedDB.open(REC_DB, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains("takes")) db.createObjectStore("takes", { keyPath: "id" }).createIndex("meetingId", "meetingId");
+        if (!db.objectStoreNames.contains("chunks")) db.createObjectStore("chunks", { keyPath: ["takeId", "seq"] });
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error || new Error("storage"));
+      req.onblocked = () => reject(new Error("storage is busy"));
+    });
+    rec.dbP.catch(() => { rec.dbP = null; });
+  }
+  return rec.dbP;
+}
+const idbDone = (tx) => new Promise((resolve, reject) => { tx.oncomplete = () => resolve(); tx.onerror = () => reject(tx.error || new Error("storage")); tx.onabort = () => reject(tx.error || new Error("storage")); });
+const idbAll = (req) => new Promise((resolve, reject) => { req.onsuccess = () => resolve(req.result || []); req.onerror = () => reject(req.error || new Error("storage")); });
+// From a click only: that is where the browser lets a page open the microphone.
+function recStart(m) {
+  if (!m || m.noAudio || !recWanted() || rec.state === "on" || rec.state === "starting") return;
+  rec.state = "starting";
+  rec.note = "";
+  renderRecUI();
+  let want;
+  try { want = navigator.mediaDevices.getUserMedia(REC_AUDIO); } catch (e) { want = Promise.reject(e); }
+  want.then((stream) => recBegin(m, stream), (e) => {
+    // Refused here: the next meeting offers the set-up again instead of trying and failing.
+    if (e && (e.name === "NotAllowedError" || e.name === "SecurityError")) safeLocalSet("mic", "");
+    recFailed(`${micSaid(e)} No backup recording is being kept.`);
+  });
+}
+async function recBegin(m, stream) {
+  const gone = () => state.cur !== m || rec.state !== "starting";
+  try {
+    const db = await recDb();
+    if (gone()) { stopTracks(stream); if (rec.state === "starting") { rec.state = "off"; renderRecUI(); } return; }
+    const mime = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"].find((t) => MediaRecorder.isTypeSupported(t)) || "";
+    const mr = new MediaRecorder(stream, mime ? { mimeType: mime, audioBitsPerSecond: 32000 } : { audioBitsPerSecond: 32000 });
+    const now = Date.now();
+    const take = { id: uid(), meetingId: m.id, startedAt: now, endedAt: now, mime: mr.mimeType || mime || "audio/webm", bytes: 0, chunks: 0 };
+    const tx = db.transaction("takes", "readwrite");
+    tx.objectStore("takes").put(take);
+    await idbDone(tx);
+    if (gone()) { stopTracks(stream); if (rec.state === "starting") { rec.state = "off"; renderRecUI(); } return; }
+    mr.ondataavailable = (e) => recChunk(take, e.data);
+    mr.onerror = () => recLost("the recorder failed");
+    const track = stream.getAudioTracks()[0];
+    if (track) track.onended = () => recLost("the microphone went away");
+    mr.start(REC_SLICE_MS);
+    Object.assign(rec, { state: "on", note: "", take, mr, stream, idleSince: 0 });
+    recMeter(stream);
+  } catch (e) {
+    console.warn("recording", e);
+    stopTracks(stream);
+    recFailed("This browser couldn't keep the recording, so no backup is being kept.");
+  }
+  renderRecUI();
+}
+function recChunk(take, blob) {
+  if (!blob || !blob.size) return;
+  take.chunks += 1;
+  take.bytes += blob.size;
+  take.endedAt = Date.now();
+  const row = { takeId: take.id, seq: take.chunks, at: take.endedAt, data: blob };
+  recDb().then((db) => {
+    const tx = db.transaction(["takes", "chunks"], "readwrite");
+    tx.objectStore("chunks").put(row);
+    tx.objectStore("takes").put({ ...take });
+    return idbDone(tx);
+  }).catch((e) => { console.warn("recording", e); if (rec.take === take) recLost(/quota/i.test(String((e && e.name) || e)) ? "this device is out of room for it" : "it couldn't be saved on this device"); });
+}
+function recStop() {
+  const { mr, stream } = rec;
+  // Its last piece still arrives after stop(), and is kept.
+  try { if (mr && mr.state !== "inactive") mr.stop(); } catch { /* already stopped */ }
+  stopTracks(stream);
+  clearInterval(rec.meterId);
+  try { if (rec.meter) rec.meter.disconnect(); } catch { /* gone */ }
+  Object.assign(rec, { mr: null, stream: null, take: null, meter: null, meterId: null, peak: 0, zeroSince: 0 });
+  if (rec.state !== "failed") { rec.state = "off"; rec.note = ""; }
+  renderRecUI();
+}
+// It was recording and stopped by itself: on record, like a stop in listening.
+function recLost(why) {
+  if (rec.state !== "on") return;
+  recStop();
+  recFailed(`The backup recording stopped: ${why}.`);
+  if (state.cur) addEvent(state.cur, `Backup recording stopped: ${why}`);
+}
+function recFailed(note) {
+  rec.state = "failed";
+  rec.note = note;
+  renderRecUI();
+}
+// A level to look at, and a warning when the microphone gives nothing at all (muted at the hardware).
+function recMeter(stream) {
+  try {
+    soundReady();
+    const ac = soundCtx;
+    if (!ac) return;
+    const src = ac.createMediaStreamSource(stream), an = ac.createAnalyser();
+    an.fftSize = 2048;
+    src.connect(an);
+    const buf = new Float32Array(an.fftSize);
+    rec.meter = src;
+    rec.zeroSince = Date.now();
+    rec.meterId = setInterval(() => {
+      an.getFloatTimeDomainData(buf);
+      let peak = 0;
+      for (let i = 0; i < buf.length; i++) { const a = Math.abs(buf[i]); if (a > peak) peak = a; }
+      rec.peak = peak;
+      if (peak > 1e-6 || ac.state !== "running") rec.zeroSince = Date.now();
+      renderRecUI();
+    }, 500);
+  } catch (e) { console.warn("meter", e); }
+}
+const recSilent = () => rec.state === "on" && rec.zeroSince > 0 && Date.now() - rec.zeroSince > 15000;
+// The recorder stops by itself when listening has been off for half an hour (the meeting is surely over),
+// or after six hours: a forgotten page must not go on recording the room.
+function recWatch() {
+  if (rec.state !== "on" || !rec.take) return;
+  const now = Date.now();
+  if (state.dictState === "listening") { rec.idleSince = 0; return; }
+  if (!rec.idleSince) rec.idleSince = now;
+  if (now - rec.idleSince > REC_IDLE_MS || now - rec.take.startedAt > REC_MAX_MS) {
+    recStop();
+    if (state.cur) addEvent(state.cur, "Backup recording stopped: listening had been off for half an hour");
+  }
+}
+setInterval(recWatch, 30000);
+function renderRecUI() {
+  const el = $("#recPill");
+  if (!el) return;
+  el.replaceChildren();
+  el.className = "pill rec";
+  el.hidden = false;
+  el.onclick = null;
+  el.title = "";
+  const m = state.cur;
+  if (!recCan() || state.settings.backup === false || !m || m.noAudio || m.status === "transcribing") { el.hidden = true; return; }
+  if (rec.state === "on") {
+    const silent = recSilent();
+    el.className = "pill rec" + (silent ? " warn" : " on");
+    el.title = "The sound is being kept on this device, so nothing is lost if listening drops out.";
+    const level = Math.min(1, Math.max(0, (Math.log10(Math.max(rec.peak, 1e-4)) + 4) / 3.5));
+    el.append(h("span", { class: "dot" }), silent ? "Backup: the microphone is silent" : `Backup recording ${fmtClock((Date.now() - rec.take.startedAt) / 1000)}`,
+      h("span", { class: "meter", "aria-hidden": "true" }, h("span", { style: `width:${Math.round(level * 100)}%` })));
+  } else if (rec.state === "starting") {
+    el.append(h("span", { class: "dot" }), "Backup starting…");
+  } else if (rec.state === "failed") {
+    el.className = "pill rec warn click";
+    el.title = rec.note;
+    el.append(h("span", { class: "dot" }), micReady() ? "Backup stopped. Click to restart" : "No backup. Click to set up");
+    el.onclick = () => { if (micReady()) { rec.state = "off"; soundReady(); recStart(state.cur); } else openDeviceCheck(); };
+  } else if (!micReady()) {
+    el.className = "pill rec click";
+    el.title = "Keep the sound on this device as well, so nothing is lost if listening drops out.";
+    el.append(h("span", { class: "dot" }), "Set up backup recording");
+    el.onclick = () => openDeviceCheck();
+  } else {
+    el.title = "The sound will be kept on this device while it listens.";
+    el.append(h("span", { class: "dot" }), "Backup ready");
+  }
+}
+/* What this device holds. */
+async function recTakesOf(meetingId) {
+  if (!recCan()) return [];
+  const db = await recDb();
+  const takes = await idbAll(db.transaction("takes").objectStore("takes").index("meetingId").getAll(meetingId));
+  return takes.filter((t) => t && t.chunks > 0).sort((a, b) => a.startedAt - b.startedAt);
+}
+async function recBlob(take) {
+  const db = await recDb();
+  const rows = await idbAll(db.transaction("chunks").objectStore("chunks").getAll(IDBKeyRange.bound([take.id, 0], [take.id, Infinity])));
+  rows.sort((a, b) => a.seq - b.seq);
+  return new Blob(rows.map((r) => r.data), { type: String(take.mime || "audio/webm").split(";")[0] });
+}
+async function recDelete(takes) {
+  if (!takes.length) return;
+  const db = await recDb();
+  const tx = db.transaction(["takes", "chunks"], "readwrite");
+  for (const t of takes) {
+    tx.objectStore("takes").delete(t.id);
+    tx.objectStore("chunks").delete(IDBKeyRange.bound([t.id, 0], [t.id, Infinity]));
+  }
+  await idbDone(tx);
+}
+async function recAll() {
+  if (!recCan()) return [];
+  const db = await recDb();
+  return idbAll(db.transaction("takes").objectStore("takes").getAll());
+}
+// Recordings past their time go, as Settings says they will. The one being made is never touched.
+async function recExpire() {
+  const days = keepDays();
+  try {
+    const all = await recAll();
+    const old = all.filter((t) => t && (!rec.take || t.id !== rec.take.id) && (!t.chunks ? Date.now() - t.startedAt > 3600000 : days > 0 && Date.now() - (t.endedAt || t.startedAt) > days * 86400000));
+    await recDelete(old);
+  } catch (e) { console.warn("recordings", e); }
+}
+const recExt = (take) => (/mp4/.test(take.mime || "") ? "m4a" : "webm");
+const takeSecs = (t) => Math.max(0, ((t.endedAt || t.startedAt) - t.startedAt) / 1000);
+const mb = (bytes) => (bytes < 1048576 ? `${Math.max(1, Math.round(bytes / 1024))} KB` : `${(bytes / 1048576).toFixed(1)} MB`);
+// Plays a take in the page, from a time in it when one is given. The browser can't jump about in a
+// recording that was still being written when it was saved until it has been told to find the end.
+async function playTake(take, fromSec, box) {
+  const audio = h("audio", { controls: "", id: "recPlayer", style: "width:100%" });
+  box.replaceChildren(h("p", { class: "status-line busy" }, "Getting the recording…"));
+  try {
+    const url = URL.createObjectURL(await recBlob(take));
+    audio.src = url;
+    await new Promise((resolve, reject) => { audio.onloadedmetadata = resolve; audio.onerror = () => reject(new Error("can't play")); });
+    if (!Number.isFinite(audio.duration)) {
+      await new Promise((resolve) => { audio.ontimeupdate = () => { audio.ontimeupdate = null; resolve(); }; audio.currentTime = 1e101; setTimeout(resolve, 4000); });
+    }
+    audio.currentTime = Math.max(0, Math.min(fromSec || 0, (Number.isFinite(audio.duration) ? audio.duration : 0) - 1));
+    box.replaceChildren(audio);
+    audio.play().catch(() => null);
+  } catch (e) {
+    console.warn("play", e);
+    box.replaceChildren(h("p", { class: "status-line bad" }, "This browser couldn't play the recording. Download it instead."));
+  }
+}
+// The take that has a moment of the meeting in it (times in ms), if this device has one.
+const takeAt = (takes, at) => takes.find((t) => t.startedAt <= at + 1500 && (t.endedAt || t.startedAt) >= at) || null;
+async function playGap(m, gap) {
+  const box = h("div");
+  const md = modal("What was missed", h("div", { class: "stack", style: "gap:10px" }, h("p", { class: "muted small-text", style: "margin:0" }, `From ${clockTime(gap[0])} to ${clockTime(gap[1])}. It starts a few seconds before listening stopped.`), box),
+    [h("button", { type: "button", class: "btn", onclick: () => md.close() }, "Close")], () => { const a = $("audio", box); if (a) a.pause(); });
+  try {
+    const take = takeAt(await recTakesOf(m.id), gap[0]);
+    if (!take) { box.replaceChildren(h("p", { class: "status-line bad" }, "This device has no recording of that stretch. It's kept only on the device that was listening, and for a limited time.")); return; }
+    await playTake(take, (gap[0] - take.startedAt) / 1000 - 3, box);
+  } catch (e) { console.warn(e); box.replaceChildren(h("p", { class: "status-line bad" }, "Couldn't open this device's recordings.")); }
+}
+// On the minutes screen: what this device has of the meeting's sound, to play, download or delete.
+function recCard(m) {
+  const card = h("div", { class: "card", id: "recCard", style: "margin-bottom:16px", hidden: "" });
+  if (!recCan()) return card;
+  const fill = async () => {
+    const takes = await recTakesOf(m.id);
+    if (!takes.length || state.cur !== m) { card.hidden = true; return; }
+    const player = h("div");
+    const until = keepDays() ? `It's deleted ${keepDays()} days after the meeting.` : "It stays until you delete it.";
+    const gaps = arr(m.drops, 300).filter((d) => d && d.back && d.back - d.at >= 30000 && takeAt(takes, d.at));
+    card.hidden = false;
+    card.replaceChildren(...[
+      h("div", { class: "card-head" }, h("h2", null, "Recording"), h("span", { class: "muted small-text" }, "on this device only")),
+      h("p", { class: "muted small-text", style: "margin:0 0 8px" }, `The sound of this meeting, kept in this browser as a backup. ${until} To turn a missed stretch into text, download it and give it to a speech tool such as WhisperX, or to Import on your Mac mini.`),
+      h("div", { class: "stack", style: "gap:8px" }, takes.map((t, i) => h("div", { class: "row space" },
+        h("span", null, `${takes.length > 1 ? `Part ${i + 1}: ` : ""}${clockTime(t.startedAt)}, ${fmtDuration(takeSecs(t))}, ${mb(t.bytes)}`),
+        h("span", { class: "row" },
+          h("button", { type: "button", class: "btn small", onclick: () => playTake(t, 0, player) }, "Play"),
+          h("button", { type: "button", class: "btn small", onclick: async (e) => { const b = e.currentTarget; b.disabled = true; try { await saveFile(`${safeName(titleOf(m))} - recording${takes.length > 1 ? ` part ${i + 1}` : ""}.${recExt(t)}`, await recBlob(t)); } catch (err) { console.warn(err); toast("Couldn't read the recording from this device.", "bad"); } b.disabled = false; } }, "Download"))))),
+      gaps.length ? h("div", { class: "row", style: "margin-top:8px" }, h("span", { class: "muted small-text" }, "Missed by listening:"), gaps.map((d) => h("button", { type: "button", class: "btn small ghost", onclick: () => { const t = takeAt(takes, d.at); playTake(t, (d.at - t.startedAt) / 1000 - 3, player); } }, `Play ${fmtClock((d.at - m.startedAt) / 1000)} to ${fmtClock((d.back - m.startedAt) / 1000)}`))) : null,
+      player,
+      h("div", { class: "row", style: "margin-top:8px" }, h("button", { type: "button", class: "btn small ghost", onclick: () => askDeleteTakes(takes, "Delete this meeting's recording from this device?", fill) }, "Delete the recording")),
+    ].filter(Boolean));
+  };
+  fill().catch((e) => console.warn("recordings", e));
+  return card;
+}
+function askDeleteTakes(takes, question, then) {
+  const md = modal(question, h("p", { style: "margin:0" }, `${plural(takes.length, "recording")}, ${mb(takes.reduce((n, t) => n + (t.bytes || 0), 0))}. The transcript and minutes stay. This can't be undone.`), [
+    h("button", { type: "button", class: "btn", onclick: () => md.close() }, "Keep"),
+    h("button", { type: "button", class: "btn primary", onclick: async () => { md.close(); try { await recDelete(takes); toast("Deleted from this device.", "good", 2500); } catch (e) { console.warn(e); toast("Couldn't delete it just now.", "bad"); } if (then) then(); } }, "Delete"),
+  ]);
+}
+// In Settings: whether this device keeps a backup, for how long, and what it holds now.
+function backupField() {
+  if (!recCan()) return null;
+  const s = state.settings;
+  const set = (k) => (val) => { s[k] = val; saveSettingsSoon(); };
+  const held = h("span", { class: "muted small-text", id: "recHeld" });
+  const wipe = h("button", { type: "button", class: "btn small ghost", hidden: "" }, "Delete them all");
+  const count = async () => {
+    const all = (await recAll()).filter((t) => t && t.chunks > 0);
+    held.textContent = all.length ? `This device holds ${plural(all.length, "recording")}, ${mb(all.reduce((n, t) => n + (t.bytes || 0), 0))}.` : "This device holds no recordings.";
+    wipe.hidden = !all.length;
+    wipe.onclick = () => askDeleteTakes(all, "Delete every recording on this device?", () => count().catch(() => null));
+  };
+  count().catch(() => { held.textContent = "This browser's storage for recordings can't be opened."; });
+  return h("div", { class: "stack", style: "gap:8px" },
+    h("span", { class: "small-text", style: "font-weight:600;color:var(--muted)" }, "Backup recording"),
+    h("label", { class: "check" }, h("input", { type: "checkbox", id: "setBackup", checked: s.backup !== false, onchange: (e) => { set("backup")(e.target.checked); if (!e.target.checked && rec.state !== "off") { rec.state = "off"; recStop(); } renderRecUI(); } }), "Keep the sound on this device while it listens, so nothing is lost if listening drops out"),
+    h("div", { class: "row" }, h("label", { for: "setKeep", class: "small-text" }, "Delete recordings after"), selectEl("setKeep", KEEP_DAYS, String(keepDays()), (v2) => { set("keepAudioDays")(Number(v2)); recExpire(); }, "select-sm"),
+      h("button", { type: "button", class: "btn small", onclick: () => openDeviceCheck() }, micReady() ? "Check this device again" : "Set up on this device")),
+    h("span", { class: "muted small-text" }, micReady() ? "Set up on this device. The sound never leaves it: it's kept in this browser only, not with your notes." : "Not set up on this device yet. Each computer you listen on is set up once."),
+    h("div", { class: "row" }, held, wipe));
+}
+/* The check: does this window have listening, the microphone, both at once, and does the recording carry
+   on when the window is hidden? It answers on the device itself, because none of that can be known from
+   outside. The microphone's first use asks once and reloads the page, so it is done here, before a
+   meeting, never in one. */
+function openDeviceCheck(resumed) {
+  if (isListening() || state.check) { toast("Stop listening before checking this device.", "warn"); return; }
+  const d = cap.dict;
+  const c = { stream: null, mr: null, bytes: 0, heard: "", dict: "idle", reason: "", hidAt: 0, hidBytes: 0, peak: 0, timer: null, result: { at: Date.now(), ua: navigator.userAgent.slice(0, 200) } };
+  const rows = {};
+  const row = (key, label) => { rows[key] = h("li", { class: "chk" }, h("span", { class: "chk-mark" }, "○"), h("span", null, h("strong", null, label), h("span", { class: "chk-said" }))); return rows[key]; };
+  const mark = (key, ok, said) => { const li = rows[key]; li.className = "chk " + (ok === true ? "ok" : ok === false ? "bad" : ok === "busy" ? "busy" : ""); $(".chk-mark", li).textContent = ok === true ? "✓" : ok === false ? "✗" : ok === "busy" ? "…" : "○"; $(".chk-said", li).textContent = said ? " " + said : ""; if (ok === true || ok === false) c.result[key] = ok; };
+  const act = h("button", { type: "button", class: "btn primary" });
+  const skip = h("button", { type: "button", class: "btn", hidden: "" }, "Skip this");
+  const say = h("p", { class: "callout", style: "margin:0" });
+  const body = h("div", { class: "stack", style: "gap:10px" },
+    h("p", { class: "muted small-text", style: "margin:0" }, "Four things, about a minute. Nothing here is saved to a meeting."),
+    h("ul", { class: "chk-list" }, row("listen", "Listening"), row("mic", "Microphone for the backup recording"), row("both", "Both at once"), row("hidden", "Carries on when this window is hidden")),
+    say);
+  const end = () => {
+    clearInterval(c.timer);
+    clearInterval(c.look);
+    document.removeEventListener("visibilitychange", onVis);
+    try { if (c.mr && c.mr.state !== "inactive") c.mr.stop(); } catch { /* stopped */ }
+    stopTracks(c.stream);
+    c.stream = null;
+    // Listening's last words and its last change of state still belong to the check, not to a meeting:
+    // it stays in charge until listening has fully stopped.
+    c.ended = true;
+    if (d && c.dict !== "idle") { d.stop().catch(() => null); setTimeout(() => { if (state.check === c) state.check = null; }, 4000); }
+    else state.check = null;
+    safeLocalSet("micAsk", "");
+    safeLocalSet("check", JSON.stringify(c.result));
+    if (P.mode === "db") { const ref = P.homeRef.collection("devices").doc(deviceId()); serial(ref.path, () => ref.set({ ...c.result, updatedAt: Date.now() })).catch((e) => console.warn("check", e)); }
+    renderRecUI();
+    if (state.route === "home") renderHome();
+    // Opened from "Start recording?": ask that again, now that the device is (or isn't) set up.
+    const again = setInterval(() => { if (!state.check) { clearInterval(again); askToRecord(state.cur); } }, 100);
+  };
+  const md = modal("Check this device", body, [skip, act], end);
+  const done = () => {
+    const good = c.result.mic === true;
+    say.textContent = good
+      ? (c.result.hidden === false ? "The microphone works here, but the recording stopped while the window was hidden, so keep this window in view during a meeting." : "This device is set up. The sound is kept here while AllKnowing listens, so a stretch that listening misses can still be played or downloaded.")
+      : "This window can't keep a backup recording. Listening still works as before, and AllKnowing says so the moment it stops.";
+    skip.hidden = true;
+    act.textContent = "Done";
+    act.onclick = () => md.close();
+  };
+  // 1. listening
+  if (d && !d.unavailable) mark("listen", true, "available in this window.");
+  else mark("listen", false, (d && d.unavailable) || noListenWhy());
+  // 2. the microphone
+  const openMic = () => {
+    mark("mic", "busy", "asking…");
+    act.disabled = true;
+    // Remembered with the screen it was asked on, for the page that comes back after the reload.
+    safeLocalSet("micAsk", `${Date.now()}|${state.route}`);
+    soundReady();
+    let want;
+    try { want = navigator.mediaDevices.getUserMedia(REC_AUDIO); } catch (e) { want = Promise.reject(e); }
+    want.then((stream) => {
+      if (state.check !== c) { stopTracks(stream); return; }
+      c.stream = stream;
+      safeLocalSet("micAsk", "");
+      // The recording also needs somewhere on this device to be kept.
+      recDb().then(() => {
+        if (state.check !== c) return;
+        safeLocalSet("mic", "ok");
+        mark("mic", true, "allowed, and this browser has room to keep the recording.");
+        act.disabled = false;
+        stepBoth();
+      }, () => {
+        if (state.check !== c) return;
+        mark("mic", false, "allowed, but this browser won't give AllKnowing anywhere to keep the recording (its storage is switched off or full).");
+        c.result.store = false;
+        act.disabled = false;
+        done();
+      });
+    }, (e) => {
+      act.disabled = false;
+      if (e && (e.name === "NotAllowedError" || e.name === "SecurityError")) {
+        // Allowing it the first time reloads the page, and this try still fails. If the page is still
+        // here in a few seconds it wasn't that: it was refused, or this window isn't given one.
+        mark("mic", "busy", "if you just allowed it, the page reloads now…");
+        setTimeout(() => {
+          if (state.check !== c) return;
+          safeLocalSet("mic", "");
+          mark("mic", false, "not allowed in this window. If you were asked and said no, allow it from this page's Permissions menu and check again. The Claude desktop app only gives a page the microphone beside a chat or opened full page (not in the Code tab), and the phone apps don't at all: claude.ai in Chrome does.");
+          done();
+        }, 5000);
+      } else { mark("mic", false, micSaid(e)); done(); }
+    });
+  };
+  // 3. listening and recording together
+  const stepBoth = () => {
+    if (!d || d.unavailable) { mark("both", null, "skipped: no listening in this window."); stepHidden(); return; }
+    say.textContent = "Next, a short test of listening and the recording together.";
+    act.textContent = "Test them together";
+    act.onclick = () => {
+      act.disabled = true;
+      mark("both", "busy", "say a few words…");
+      say.textContent = "Say a few words out loud.";
+      // Straight from this click: listening only starts that way.
+      const lang = state.settings.dictLang;
+      (lang ? d.start({ language: lang }) : d.start()).catch((e) => { c.reason = (e && e.code) || "upstream_error"; });
+      try {
+        c.mr = new MediaRecorder(c.stream);
+        c.mr.ondataavailable = (e) => { c.bytes += e.data.size; };
+        c.mr.start(1000);
+      } catch (e) { console.warn(e); }
+      try {
+        const ac = soundCtx, an = ac.createAnalyser();
+        an.fftSize = 2048;
+        const buf = new Float32Array(an.fftSize);
+        ac.createMediaStreamSource(c.stream).connect(an);
+        c.level = () => { an.getFloatTimeDomainData(buf); let p = 0; for (let i = 0; i < buf.length; i++) p = Math.max(p, Math.abs(buf[i])); c.peak = Math.max(c.peak, p); };
+      } catch { c.level = () => 0; }
+      const t0 = Date.now();
+      c.look = setInterval(() => c.level(), 60);
+      c.timer = setInterval(() => {
+        const heard = c.heard.trim(), sound = c.peak > 1e-4;
+        // A second more after the first words, so the recorder has handed over a piece.
+        if (heard && c.bytes > 0) {
+          clearInterval(c.timer);
+          clearInterval(c.look);
+          c.result.peak = Math.round(c.peak * 1000) / 1000;
+          mark("both", true, `listening heard “${heard.slice(0, 60)}” and the recording ${sound ? "has sound" : "ran, but the microphone gave it silence: check it isn't muted"}.`);
+          act.disabled = false;
+          stepHidden();
+        } else if (Date.now() - t0 > 20000 || (c.reason && c.dict === "idle")) {
+          clearInterval(c.timer);
+          clearInterval(c.look);
+          const why = c.reason ? `listening didn't start (${dropWhy(c.reason)})` : !heard ? "listening heard nothing" : "the recorder gave nothing";
+          mark("both", false, `${why}${c.bytes > 0 ? "; the recording itself worked" : ""}.`);
+          c.result.bothWhy = c.reason || (!heard ? "nothing heard" : "no data");
+          act.disabled = false;
+          stepHidden();
+        }
+      }, 400);
+    };
+  };
+  // 4. hidden
+  const onVis = () => {
+    if (!c.watching) return;
+    if (document.visibilityState === "hidden") { c.hidAt = Date.now(); c.hidBytes = c.bytes; c.hidDict = c.dict; return; }
+    if (!c.hidAt) return;
+    const secs = (Date.now() - c.hidAt) / 1000;
+    if (secs < 5) { say.textContent = `That was only ${Math.round(secs)} seconds. Hide this window for about 10, then come back.`; c.hidAt = 0; return; }
+    // Give the recorder a moment to hand over what it gathered while hidden.
+    setTimeout(() => {
+      const grew = c.bytes - c.hidBytes;
+      const recOn = grew > secs * 400;
+      const listenOn = c.hidDict === "listening" ? c.dict === "listening" : null;
+      Object.assign(c.result, { hiddenSecs: Math.round(secs), hiddenBytes: grew, hiddenListening: listenOn, hiddenReason: c.reason });
+      mark("hidden", recOn, `hidden for ${Math.round(secs)} seconds: the recording ${recOn ? "carried on" : "stopped"}${listenOn === null ? "" : listenOn ? ", and so did listening" : `, and listening stopped (${dropWhy(c.reason || "hidden")}), which is where the recording covers for it`}.`);
+      c.watching = false;
+      done();
+    }, 1300);
+  };
+  const stepHidden = () => {
+    if (!c.mr || c.mr.state === "inactive") {
+      try { c.mr = new MediaRecorder(c.stream); c.mr.ondataavailable = (e) => { c.bytes += e.data.size; }; c.mr.start(1000); } catch (e) { console.warn(e); mark("hidden", null, "skipped."); done(); return; }
+    }
+    c.watching = true;
+    mark("hidden", "busy", "waiting for you to hide it…");
+    say.textContent = "Now hide this window for about 10 seconds, the way it would be in a meeting: put your call or another app over it, or switch tabs. Then come back.";
+    act.textContent = "I covered it and nothing happened";
+    act.disabled = false;
+    act.onclick = () => { mark("hidden", null, "this window didn't count as hidden when you covered it, so covering it that way stops nothing here."); c.result.hidden = "not hidden"; c.watching = false; done(); };
+    skip.hidden = false;
+    skip.onclick = () => { mark("hidden", null, "skipped."); c.watching = false; done(); };
+  };
+  state.check = c;
+  c.onHeard = (text) => { if (text) c.heard = (c.heard + " " + text).slice(-200); };
+  c.onDict = (s, reason) => { c.dict = s; if (s === "idle" && reason && reason !== "stopped") c.reason = reason; if (s === "idle" && c.ended && state.check === c) state.check = null; };
+  document.addEventListener("visibilitychange", onVis);
+  if (!navigator.mediaDevices || !window.MediaRecorder) { mark("mic", false, "this browser can't record."); done(); return; }
+  say.textContent = resumed ? "The page reloaded to switch the microphone on. One more click finishes it." : "First, allow the microphone. claude.ai asks once, and the page reloads when you say yes; your browser may then ask as claude.ai.";
+  act.textContent = resumed ? "Finish" : "Allow the microphone";
+  act.onclick = openMic;
+}
+function deviceId() {
+  let id = safeLocalGet("device");
+  if (!id || !okId(id)) { id = uid(); safeLocalSet("device", id); }
+  return id;
+}
+// The microphone was asked for a moment ago and the page reloaded: the screen to go back to, where the
+// check then carries on.
+function micAsked() {
+  const [at, route] = String(safeLocalGet("micAsk") || "").split("|");
+  if (!(Number(at) > 0) || micReady() || Date.now() - Number(at) > 120000 || !recCan()) return null;
+  return { route: ROUTES.includes(route) ? route : "home" };
+}
+
+/* ---------- a meeting in the calendar is starting ----------
+   With Outlook connected, the page looks at the calendar every few minutes while it is open, and when a
+   meeting is about to start (or started in the last quarter of an hour) it asks whether to record it. One
+   click makes the meeting from the invite and starts listening. This only happens while AllKnowing is
+   open: a page can't tell that a call has started on the computer. */
+const CAL_EVERY_MS = 10 * 60000, CAL_EARLY_MS = 2 * 60000, CAL_LATE_MS = 15 * 60000;
+const cal = { events: [], at: 0, busy: false, error: "" };
+const calOn = () => !!(cap.mcp && state.settings.calPrompt !== false);
+const evKey = (ev) => `${ev.id || ev.subject || ""}|${(ev.start && ev.start.dateTime) || ""}`;
+const evTime = (ev) => { const d = evDate(ev.start); return d ? d.getTime() : 0; };
+// An invite's text without the join details a Teams or Zoom invite ends with.
+const inviteText = (ev) => { const t = String((typeof ev.summary === "string" ? ev.summary : typeof ev.bodyPreview === "string" ? ev.bodyPreview : "") || "").split(/_{8,}|-{8,}/)[0].trim(); return t.length >= 15 ? t.slice(0, 1500) : ""; };
+function calSeen() { try { return obj(JSON.parse(safeLocalGet("calAsked") || "{}")); } catch { return {}; } }
+// Asked about (or already being recorded): not asked again, here or after a reload. Another calendar
+// entry for the same start is the same meeting.
+function calMark(ev) {
+  const seen = calSeen(), now = Date.now();
+  for (const k of Object.keys(seen)) if (now - seen[k] > 36 * 3600000) delete seen[k];
+  seen[evKey(ev)] = now;
+  seen[`at|${evTime(ev)}`] = now;
+  safeLocalSet("calAsked", JSON.stringify(seen));
+}
+const calAsked = (ev, seen = calSeen()) => !!(seen[evKey(ev)] || seen[`at|${evTime(ev)}`]);
+async function calLoad(force) {
+  if (!calOn() || cal.busy || (!force && Date.now() - cal.at < CAL_EVERY_MS)) return;
+  cal.busy = true;
+  try {
+    const now = Date.now();
+    const res = await cap.mcp.callTool(SERVER, "outlook_calendar_search", { query: "*", afterDateTime: new Date(now - 3600000).toISOString(), beforeDateTime: new Date(now + 18 * 3600000).toISOString(), order: "oldest", limit: 25 });
+    const people = (ev) => arr(ev.namedAttendees, 60).length || arr(ev.attendees, 60).length;
+    const seen = new Map();
+    // The same meeting twice in the calendar (one's own entry and the invite): the one with the people on it.
+    for (const ev of eventsFromResult(res).filter((x) => !x.isAllDay && evTime(x) && x.calendarOwnerResponse !== "declined")) {
+      const k = `${evTime(ev)}|${normKey(ev.subject)}`;
+      if (!seen.has(k) || people(ev) > people(seen.get(k))) seen.set(k, ev);
+    }
+    cal.events = [...seen.values()].sort((a, b) => evTime(a) - evTime(b));
+    cal.error = "";
+  } catch (e) {
+    cal.events = [];
+    cal.error = mcpErrorText(e);
+  }
+  cal.at = Date.now();
+  cal.busy = false;
+  renderComingUp();
+}
+// The meeting to ask about now, if there is one: the entry with the most people on it for that start.
+function calDue() {
+  const now = Date.now(), seen = calSeen();
+  const due = cal.events.filter((ev) => { const t = evTime(ev); return t - now <= CAL_EARLY_MS && now - t <= CAL_LATE_MS && !calAsked(ev, seen); });
+  const people = (ev) => arr(ev.namedAttendees, 60).length || arr(ev.attendees, 60).length;
+  return due.sort((a, b) => evTime(a) - evTime(b) || people(b) - people(a))[0] || null;
+}
+function calTick() {
+  if (!calOn() || !state.booted) return;
+  calLoad();
+  const ev = calDue();
+  if (!ev) return;
+  // Already listening as it starts: that is this meeting, or the one being recorded matters more.
+  if (isListening() || (state.cur && state.cur.event === evKey(ev) && state.cur.startedAt)) { calMark(ev); return; }
+  if (state.check || document.querySelector(".overlay") || !cap.dict || cap.dict.unavailable) return;
+  calAsk(ev);
+}
+// The meeting that's open and waiting to start is the one to record into; otherwise a new one.
+const calUsesOpen = (m, ev) => !!(m && !m.startedAt && m.status === "prep" && m.source !== "import" && (m.event === evKey(ev) || ((m.title || m.plan) && Date.now() - m.createdAt < 12 * 3600000)));
+function applyEvent(m, ev, over) {
+  const d = evDate(ev.start);
+  const where = ev.location ? (typeof ev.location === "string" ? ev.location : ev.location.displayName || "") : "";
+  if (over || !m.title) m.title = str(ev.subject, 200) || m.title;
+  if (over || !m.prep.when) m.prep.when = [d ? d.toLocaleString([], { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : "", where].filter(Boolean).join(" · ");
+  const att = attendeesText(ev);
+  if (att && (over || !m.prep.attendees)) m.prep.attendees = att;
+  const said = inviteText(ev);
+  if (said && !m.prep.background.includes(said)) m.prep.background = (m.prep.background ? m.prep.background + "\n\n" : "") + "From the invite: " + said;
+  m.event = evKey(ev);
+}
+// From the click on Start recording: the meeting, the Live screen and listening, with nothing awaited.
+function recordEvent(ev, noAudio) {
+  let m = state.cur;
+  const open = calUsesOpen(m, ev);
+  if (!open) {
+    flushSaves();
+    const now = Date.now();
+    m = normalizeMeeting({ id: uid(), mode: "meeting", title: "", createdAt: now, updatedAt: now, status: "prep", segs: [] });
+    state.cur = m;
+    resetLiveRuntime();
+    safeLocalSet("lastMeeting", m.id);
+  }
+  applyEvent(m, ev, !open);
+  if (noAudio) m.noAudio = true;
+  askedToRecord.add(m.id);
+  go("live");
+  startListening();
+  saveMeeting(m);
+}
+function calAsk(ev) {
+  calMark(ev);
+  const t = evTime(ev), late = Date.now() > t + 60000;
+  const open = calUsesOpen(state.cur, ev);
+  const backup = recWanted();
+  const sound = soundChoice();
+  const who = attendeesText(ev).replace(/\s*<[^>]*>/g, "");
+  chime("soft");
+  const md = modal("Start recording?", h("div", { class: "stack", style: "gap:10px" },
+    h("p", { style: "margin:0", id: "calSaid" }, h("strong", null, str(ev.subject, 120) || "A meeting"), ` ${late ? "started" : "starts"} at ${clockTime(t)}, from your Outlook calendar.`),
+    who ? h("p", { class: "muted small-text", style: "margin:0" }, who.length > 160 ? who.slice(0, 160) + "…" : who) : null,
+    h("p", { class: "muted small-text", style: "margin:0" }, `${open ? `It will record into the meeting you have open, “${titleOf(state.cur)}”.` : "It will make the meeting from the invite."} AllKnowing listens and writes down what's said. Keep this window in view: claude.ai stops listening when it's hidden.`),
+    sound.el,
+    h("p", { class: "callout" }, backup ? "Let everyone in the meeting know it's being recorded." : "Let everyone in the meeting know it's listening.")),
+    [h("button", { type: "button", class: "btn", onclick: () => md.close() }, "Not this one"),
+      h("button", { type: "button", class: "btn primary", onclick: () => { const off = sound.off(); md.close(); recordEvent(ev, off); } }, "Start recording")]);
+}
+// On Home: what's on today, each with a way to record it.
+function renderComingUp() {
+  const box = $("#comingUp");
+  if (!box) return;
+  box.replaceChildren();
+  box.hidden = true;
+  if (!calOn() || !cap.dict) return;
+  const now = Date.now();
+  const list = cal.events.filter((ev) => now - evTime(ev) <= CAL_LATE_MS && evTime(ev) - now < 14 * 3600000).slice(0, 4);
+  if (!list.length) return;
+  box.hidden = false;
+  box.append(h("div", { class: "card-head" }, h("h2", null, "Coming up"), h("span", { class: "muted small-text" }, "from your Outlook calendar")),
+    h("div", null, list.map((ev) => h("div", { class: "mrow" },
+      h("span", { class: "mode-badge" }, clockTime(evTime(ev))),
+      h("span", { class: "mtitle", style: "cursor:default" }, str(ev.subject, 120) || "(no subject)"),
+      h("span", { class: "mstatus" }, evTime(ev) <= now ? "now" : `in ${spanWords(evTime(ev) - now)}`),
+      h("button", { type: "button", class: "btn small", onclick: () => { if (isListening()) { toast("Stop listening before starting something new.", "warn"); return; } calAsk(ev); } }, "Record")))),
+    h("p", { class: "muted small-text", style: "margin:8px 0 0" }, "While AllKnowing is open it asks to record when one of these starts."));
+}
+setInterval(calTick, 20000);
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") calTick(); });
+
+// In the two "Start recording?" questions, when this device keeps a backup: a way to leave the sound out
+// of this one meeting.
+function soundChoice() {
+  if (!recWanted()) return { el: null, off: () => false };
+  const box = h("input", { type: "checkbox", id: "keepSound", checked: true });
+  return { el: h("label", { class: "check small-text" }, box, `Keep the sound of this meeting on this device ${keepSaid()}, as a backup in case listening drops out`), off: () => !box.checked };
+}
 // Opening a meeting that hasn't started asks once whether to start recording, so it's a choice made on
 // purpose and a moment to tell the room. Where this window can't listen, it says why instead.
 const askedToRecord = new Set();
 function askToRecord(m) {
-  if (!m || m.startedAt || m.status === "transcribing" || m.source === "import" || isListening() || askedToRecord.has(m.id)) return;
+  if (!m || m.startedAt || m.status === "transcribing" || m.source === "import" || isListening() || state.check || askedToRecord.has(m.id)) return;
   if (!state.booted || state.route !== "live" || document.querySelector(".overlay")) return;
   askedToRecord.add(m.id);
   const d = cap.dict;
@@ -2182,13 +2892,21 @@ function askToRecord(m) {
   const cost = via === "soniox" ? "Listening with Soniox, which tells voices apart: about US$0.12 an hour."
     : via === "browser" ? "Listening with this browser's own speech recognition: free."
     : window.claude && window.claude.standalone ? "" : "Listening with claude.ai's own speech recognition: part of your Claude plan.";
+  // claude.ai's own listening (not one of the web app's listeners): the one that stops when its window is hidden.
+  const mine = !via && !(window.claude && window.claude.standalone);
+  const backup = recWanted();
+  const sound = soundChoice();
   const md = modal("Start recording?", h("div", { class: "stack", style: "gap:10px" },
-    h("p", { style: "margin:0" }, "AllKnowing will listen, write down what's said and help as the meeting goes. It keeps the transcript, not the audio."),
+    h("p", { style: "margin:0" }, `AllKnowing will listen, write down what's said and help as the meeting goes.${backup ? "" : " It keeps the transcript, not the audio."}`),
+    sound.el,
     cost ? h("p", { class: "muted small-text", style: "margin:0" }, cost) : null,
-    h("p", { class: "callout" }, "Let everyone in the meeting know it's listening.")),
+    mine ? h("p", { class: "muted small-text", style: "margin:0" }, "Keep this window open and in view. claude.ai stops listening when the window is hidden or minimised; AllKnowing sounds an alert when that happens, and a click carries on.") : null,
+    !backup && recCan() && state.settings.backup !== false ? h("p", { class: "muted small-text", style: "margin:0" }, "The backup recording isn't set up on this device, so a stretch that listening misses would be lost. ",
+      h("button", { type: "button", class: "btn small", id: "setUpFirst", onclick: () => { askedToRecord.delete(m.id); md.close(); openDeviceCheck(); } }, "Set it up first")) : null,
+    h("p", { class: "callout" }, backup ? "Let everyone in the meeting know it's being recorded." : "Let everyone in the meeting know it's listening.")),
     [h("button", { type: "button", class: "btn", onclick: () => md.close() }, "Not yet"),
       // Straight from the click: the browser only lets a page start the microphone from one.
-      h("button", { type: "button", class: "btn primary", onclick: () => { md.close(); startListening(); } }, "Start recording")]);
+      h("button", { type: "button", class: "btn primary", onclick: () => { if (sound.off()) { m.noAudio = true; state.dirtyMeeting = true; } md.close(); startListening(); } }, "Start recording")]);
 }
 function startListening() {
   const d = cap.dict;
@@ -2196,7 +2914,7 @@ function startListening() {
   if (!m) return;
   if (m.status === "transcribing") { toast("This meeting's recording is still being turned into text.", "warn", 5000); return; }
   if (!d) { toast(`${noListenWhy()} You can still type below.`, "warn", 9000); return; }
-  if (state.dictState === "starting") return;
+  if (state.dictState === "starting" || state.check) return;
   // From the click: the alert sound for a later drop can only be made ready inside one.
   soundReady();
   state.resumeTriedAt = Date.now();
@@ -2211,6 +2929,8 @@ function startListening() {
   const first = !m.startedAt;
   if (first) { m.startedAt = Date.now(); m.status = "live"; state.dirtyMeeting = true; }
   ensureClock();
+  // The backup recording, in the same click (a device not set up yet is left alone: asking now would reload the page).
+  recStart(m);
   p.then(() => {
     if (first || !m.live) runLiveUpdate("kickoff");
   }).catch((e) => {
@@ -2412,6 +3132,7 @@ function renderLive() {
     h("button", { type: "button", id: "listenBtn", class: "btn big primary", onclick: () => (isListening() ? stopListening() : startListening()) }),
     h("span", { id: "listenPill", class: "pill" }),
     h("span", { id: "clock", class: "clock" }, "00:00"),
+    h("span", { id: "recPill", class: "pill rec", hidden: "" }),
     selectEl("dictLang", DICT_LANGS, state.settings.dictLang, (val) => { state.settings.dictLang = val; saveSettingsSoon(); if (isListening()) toast("The new language applies next time you start listening."); }, "select-sm"),
     h("span", { class: "spacer" }),
     h("button", { type: "button", class: "btn", id: "autoBtn", "aria-pressed": String(!!state.settings.auto), title: "Refresh the picture automatically while people talk", onclick: (e) => { state.settings.auto = !state.settings.auto; e.currentTarget.setAttribute("aria-pressed", String(state.settings.auto)); saveSettingsSoon(); toast(state.settings.auto ? "Auto-update on." : "Auto-update off."); } }, "Auto-update"),
@@ -2477,6 +3198,7 @@ function renderListenUI() {
     pill.className = "pill" + (s === "listening" ? " on" : "");
     pill.replaceChildren(h("span", { class: "dot" }), s === "listening" ? "Listening" : s === "starting" ? "Starting…" : s === "finishing" ? "Finishing…" : m && m.startedAt ? "Paused" : "Not started");
   }
+  renderRecUI();
   const note = $("#listenNote");
   if (note) {
     note.replaceChildren();
@@ -2489,7 +3211,7 @@ function renderListenUI() {
 }
 // ord: only in the import preview, where the lines aren't a meeting's yet (their voices in order heard).
 function segEl(s, ord) {
-  if (s.kind === "event") return h("div", { class: "seg event" }, `— ${s.text} —`);
+  if (s.kind === "event") return h("div", { class: "seg event" }, `— ${s.text} —`, s.rec && Array.isArray(s.gap) && recCan() && !ord ? h("button", { type: "button", class: "btn small ghost", style: "margin-left:8px", onclick: () => playGap(state.cur, s.gap) }, "Play it") : null);
   return h("div", { class: "seg" + (s.kind === "note" ? " note" : "") },
     h("span", { class: "meta" }, fmtClock(s.t)),
     s.kind === "note" ? h("span", { class: "sp" }, "Note") : speakerTag(s, ord),
@@ -2640,6 +3362,7 @@ async function endMeeting() {
   m.endedAt = Date.now();
   alarmStop();
   beatStop();
+  if (rec.state !== "off") { rec.state = "off"; recStop(); }
   state.drop = null;
   renderDropBar();
   state.dirtyMeeting = true;
@@ -2904,7 +3627,10 @@ function filingField() {
 }
 // True when the file went out (not when it was copied instead, or the save was cancelled).
 async function saveFile(filename, data) {
-  if (!cap.downloads) { await copy(data); toast("Downloads aren't available here, so it was copied to your clipboard instead.", "warn", 6000); return false; }
+  if (!cap.downloads) {
+    if (typeof data !== "string") { toast("Downloads aren't available in this window.", "warn", 6000); return false; }
+    await copy(data); toast("Downloads aren't available here, so it was copied to your clipboard instead.", "warn", 6000); return false;
+  }
   try { await cap.downloads.save({ filename, data }); return true; }
   catch (e) { const code = e && e.code; if (code && !/cancel|declin|dismiss/.test(code)) toast(`Couldn't save the file (${code}).`, "bad"); return false; }
 }
@@ -3115,6 +3841,7 @@ function drawAfter(v) {
     n ? projectRow(m) : null));
   if (state.minutesBusy) setMinutesStatus("Writing… usually 30-90 seconds.", "busy");
   if (gapsOf(m).length) v.append(h("div", { class: "banner", id: "gapNote" }, h("span", null, gapSaid(m))));
+  v.append(recCard(m));
   // Hours of talk: more than goes into one request for minutes, so say which end is kept whole.
   if (txChars(m) > 50000 && bytes(txLines(m, Infinity)) > MINUTES_TRANSCRIPT_BYTES) v.append(h("div", { class: "banner" }, h("span", null, "This is a very long transcript. The minutes cover the later part in full and may miss detail from the start.")));
   if (!n) {
@@ -4208,9 +4935,18 @@ async function init(hotData) {
     try { const m = await loadMeeting(want); if (m && m.mode !== "werewolf") { state.cur = m; resetLiveRuntime(); noteClosedPage(m); } } catch (e) { console.warn(e); }
   }
   state.booted = true;
+  if (recCan()) recExpire();
+  const asked = micAsked();
   const fromHash = location.hash.slice(1);
-  const r = hotData.route || (ROUTES.includes(fromHash) ? fromHash : "home");
+  const r = (asked && asked.route) || hotData.route || (ROUTES.includes(fromHash) ? fromHash : "home");
   go(state.cur || !["prep", "live", "after"].includes(r) ? r : "home");
+  // Before anything else asks a question on that screen.
+  if (asked) openDeviceCheck(true);
+  if (calOn()) {
+    const firstClick = (e) => { if (e.isTrusted) { document.removeEventListener("click", firstClick, true); soundReady(); } };
+    document.addEventListener("click", firstClick, true);
+    calLoad(true).then(calTick);
+  }
 }
 const hot = window.claude && window.claude.hot;
 try { if (hot && hot.snapshot) hot.snapshot(() => ({ route: state.route, meetingId: state.cur ? state.cur.id : null })); } catch { /* ignore */ }

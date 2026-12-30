@@ -6,6 +6,7 @@ This fork is based on the official Recordly **v1.4.0** release line (upstream co
 
 - Don't merge or pull upstream `main`. Upstream replaced it with a 2.0 rewrite whose history split from 1.4.0 in Nov 2025, so a merge drags in a different codebase.
 - Don't use GitHub's "Sync fork" button, for the same reason. It offers to throw away this fork's commits.
+- Don't put real people, meetings, figures or calendar entries into tests, fixtures, docs or commit messages. This repository is public. Use made-up ones (the browser tests' are).
 
 ## Day to day
 

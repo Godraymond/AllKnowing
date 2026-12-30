@@ -203,6 +203,13 @@ main { padding: 20px; max-width: 1480px; margin: 0 auto; }
 .situation { font-size: 15.5px; margin: 8px 0 0; }
 .watch { margin: 10px 0 0; padding: 0; list-style: none; display: grid; gap: 6px; }
 .watch li { border-left: 3px solid var(--warn); padding: 5px 10px; background: color-mix(in srgb, var(--warn) 11%, transparent); border-radius: 0 8px 8px 0; font-size: 14px; }
+/* Listening stopped by itself: says so on every screen until it's back. */
+.dropbar { flex-basis: 100%; display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 10px 14px; border-radius: 10px; background: var(--live); color: #fff; font-weight: 700; font-size: 14.5px; }
+.dropbar.soft { background: color-mix(in srgb, var(--warn) 16%, var(--surface)); color: var(--ink); border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--line)); }
+.dropbar .btn { background: #fff; color: var(--ink); border-color: transparent; }
+.dropbar .btn.ghost { background: transparent; color: inherit; border-color: currentColor; }
+#dropBar { flex-basis: 100%; }
+#dropBar:empty { display: none; }
 .banner { padding: 10px 14px; border-radius: 10px; background: color-mix(in srgb, var(--warn) 13%, var(--surface)); border: 1px solid color-mix(in srgb, var(--warn) 40%, var(--line)); display: flex; gap: 10px; align-items: center; justify-content: space-between; flex-wrap: wrap; margin-bottom: 12px; font-size: 14px; }
 
 /* The mind map: the meeting, a branch per topic, its points as leaves. Boxes and lines only, so it
@@ -355,6 +362,7 @@ details > summary { cursor: pointer; font-weight: 700; }
     <button type="button" data-route="import">Import</button>
   </nav>
   <div class="current" id="currentBox"></div>
+  <div id="dropBar"></div>
 </header>
 <main>
   <div id="globalBanner"></div>
@@ -548,7 +556,7 @@ const minutesShape = (zh, voices = false) => `{
 const state = {
   route: "home",
   booted: false,
-  settings: { myName: "", aiLang: "match", liveTier: "default", auto: true, autoEvery: 60, dictLang: "", zhMinutes: true },
+  settings: { myName: "", aiLang: "match", liveTier: "default", auto: true, autoEvery: 60, dictLang: "", zhMinutes: true, dropSound: true },
   meetings: [],
   todos: [],
   // The Claude projects that file meetings (written by their filing runs): { key, name, about, schedule, lastFiledAt }
@@ -581,6 +589,10 @@ const state = {
   sayNow: null,
   sayCtl: null,
   listenNote: "",
+  // Listening that stopped by itself and isn't back yet: { at, reason, auto, i (its place in m.drops), here }
+  drop: null,
+  wasListening: false,
+  resumeTriedAt: 0,
   prepImages: [],
   imagesOK: false,
   todoFilter: "open",
@@ -1001,6 +1013,10 @@ function resetLiveRuntime() {
   state.listenNote = "";
   state.prepImages = [];
   state.aiStatus = null;
+  alarmStop();
+  state.wasListening = false;
+  state.drop = openDrop(m);
+  renderDropBar();
 }
 function newMeeting() {
   if (isListening()) { toast("Stop listening before starting something new.", "warn"); return; }
@@ -1039,6 +1055,7 @@ function go(route) {
   }
   if (location.hash.slice(1) !== route) { try { history.replaceState(null, "", "#" + route); } catch { /* ignore */ } }
   renderCurrentBox();
+  renderDropBar();
   renderRoute();
   window.scrollTo(0, 0);
 }
@@ -1289,6 +1306,7 @@ function renderSettingsCard() {
         h("div", { class: "field" }, h("label", { for: "setTier" }, "Live updates"), selectEl("setTier", [["default", "Thorough (better reads)"], ["quick", "Fast (lighter on usage)"]], s.liveTier, set("liveTier"))),
         h("div", { class: "field" }, h("label", { for: "setEvery" }, "Auto-update at most every"), selectEl("setEvery", [["30", "30 seconds"], ["45", "45 seconds"], ["60", "1 minute"], ["120", "2 minutes"], ["300", "5 minutes"]], String(s.autoEvery), (v2) => set("autoEvery")(Number(v2))))),
       h("label", { class: "check" }, h("input", { type: "checkbox", checked: s.zhMinutes !== false, onchange: (e) => set("zhMinutes")(e.target.checked) }), "Add a 繁體中文 version to meeting minutes"),
+      h("label", { class: "check" }, h("input", { type: "checkbox", id: "setDropSound", checked: s.dropSound !== false, onchange: (e) => set("dropSound")(e.target.checked) }), "Sound an alert when listening stops by itself"),
       filingField(),
       notesField()));
 }
@@ -1640,6 +1658,7 @@ function promptMinutes(m) {
         : "FULL TRANSCRIPT (speech-to-text: expect misheard words; [Name] marks speakers when tagged; (note) lines are the user's notes):",
     ...(voices ? [`${voiceNote(m)} A tag with only vN is a voice nobody has named: work out who it is from what's said where you can, and otherwise keep that person's points together.`] : []),
     ...(hasDoubts(m) ? [DOUBT_NOTE] : []),
+    ...(gapsOf(m).length ? [gapNote(m)] : []),
     m.segs.length ? txLines(m, MINUTES_TRANSCRIPT_BYTES) : "(no transcript)",
     "",
     "Reply with only a JSON object in exactly this shape:",
@@ -1942,11 +1961,19 @@ function onDictState(s, reason, message) {
     state.openSegId = null;
     state.curVoice = 0;
     if (reason && reason !== "stopped") state.listenNote = message || LISTEN_MSG[reason] || "Listening stopped. Tap Resume to try again.";
+    // It was listening and stopped for a reason that wasn't this page's own Stop: put that on record.
+    if (state.wasListening && reason !== "stopped") noteDrop(reason || "upstream_error");
+    if (reason === "stopped") beatStop();
+    state.wasListening = false;
     flushSaves();
   } else if (s === "listening") {
     state.listenNote = "";
     state.lastHeardAt = 0;
+    state.wasListening = true;
+    noteBack();
+    beat();
   }
+  renderDropBar();
   renderListenUI();
   renderChips();
   renderCurrentBox();
@@ -1964,6 +1991,176 @@ function noListenWhy() {
   if (/Safari\//.test(ua) && !/Chrome\/|Chromium\/|Edg\//.test(ua)) return "Safari can't listen in claude.ai. Open this page in Chrome or Edge, or in the Claude desktop app.";
   return "Listening isn't available in this window. Reload the page. It works in Chrome or Edge on a computer, and in the Claude desktop app's main window.";
 }
+/* ---------- when listening stops by itself ----------
+   claude.ai's listening ends when its window is hidden, after 60 minutes, or when the speech service
+   fails, and it can only be started again from a click. So a stop is put on record where it happened (a
+   line in the transcript and m.drops: [{ at, reason, back }], times in ms), said on every screen with a
+   sound, and the next click on the Live screen starts it again. The minutes are told what's missing. */
+const DROP_WORDS = {
+  hidden: "this window was hidden",
+  time_limit: "claude.ai listens for 60 minutes at a time",
+  upstream_error: "the microphone or the speech service failed",
+  rate_limited: "too many dictation sessions were open at once",
+  viewer_stopped: "it was stopped with Claude's own Stop button",
+  not_granted: "listening was switched off, or the microphone was blocked",
+  dismissed: "the permission question was closed",
+  unavailable: "listening isn't available here",
+  reload: "this page was closed or reloaded",
+};
+// Stops that nobody chose: these sound the alert, and a click carries on.
+const DROP_AUTO = ["hidden", "time_limit", "upstream_error", "rate_limited", "reload"];
+const DROP_ARM_MS = 30 * 60000, DROP_SHOW_MS = 3 * 3600000;
+const dropWhy = (reason) => DROP_WORDS[reason] || DROP_WORDS.upstream_error;
+const dropIsAuto = (reason) => DROP_AUTO.includes(reason) || !(reason in DROP_WORDS);
+function spanWords(ms) {
+  const sec = Math.max(0, Math.round(ms / 1000));
+  if (sec < 90) return plural(sec, "second");
+  const mins = Math.round(sec / 60);
+  if (mins < 90) return plural(mins, "minute");
+  const rest = mins % 60;
+  return plural(Math.floor(mins / 60), "hour") + (rest ? ` ${plural(rest, "minute")}` : "");
+}
+// The stretches nothing was heard in, as seconds from the start: [from, to], to null while it's still out.
+function gapsOf(m, minSec = 30) {
+  if (!m || !m.startedAt) return [];
+  return arr(m.drops, 300).filter((d) => d && d.at > 0).map((d) => {
+    const end = d.back || (m.endedAt > d.at ? m.endedAt : 0);
+    return [Math.max(0, (d.at - m.startedAt) / 1000), end ? (end - m.startedAt) / 1000 : null];
+  }).filter(([a, b]) => b == null || b - a >= minSec);
+}
+const gapList = (m) => gapsOf(m).map(([a, b]) => (b == null ? `from ${fmtClock(a)} on` : `${fmtClock(a)} to ${fmtClock(b)} (${spanWords((b - a) * 1000)})`)).join(", ");
+const gapSaid = (m) => `Listening dropped out during this meeting, so the transcript has nothing for ${gapList(m)}.`;
+const gapNote = (m) => `Listening dropped out during this meeting, so nothing was captured for ${gapList(m)} (times as in the transcript, which marks each one). Don't guess at what was said then, and say in the summary that the record has these gaps.`;
+function addEvent(m, text, more) {
+  const at = (more && more.at) || Date.now();
+  const seg = { id: uid(), t: Math.max(0, (at - (m.startedAt || at)) / 1000), sp: "", text, kind: "event" };
+  if (more && more.gap) seg.gap = more.gap;
+  m.segs.push(seg);
+  if (m === state.cur) { markSegDirty(m.segs.length - 1); state.openSegId = null; renderSegUpdate(seg); }
+  return seg;
+}
+// A stop still open on a meeting that's under way: the one to show when the meeting is opened.
+function openDrop(m) {
+  if (!m || m.status !== "live" || m.endedAt) return null;
+  const list = arr(m.drops, 300);
+  const i = list.length - 1;
+  const d = list[i];
+  if (!d || d.back || !(d.at > 0) || Date.now() - d.at > DROP_SHOW_MS) return null;
+  return { at: d.at, reason: d.reason, auto: dropIsAuto(d.reason), i, here: false };
+}
+function noteDrop(reason) {
+  const m = state.cur;
+  if (!m || m.status === "transcribing") return;
+  const now = Date.now();
+  m.drops = arr(m.drops, 300);
+  m.drops.push({ at: now, reason });
+  state.drop = { at: now, reason, auto: dropIsAuto(reason), i: m.drops.length - 1, here: true };
+  addEvent(m, `Listening stopped: ${dropWhy(reason)}`);
+  state.dirtyMeeting = true;
+  if (state.drop.auto) alarmStart();
+  renderDropBar();
+}
+function noteBack() {
+  const m = state.cur, d = state.drop;
+  alarmStop();
+  if (!m || !d) return;
+  const now = Date.now();
+  const rec = arr(m.drops, 300)[d.i];
+  if (rec && !rec.back) rec.back = now;
+  addEvent(m, `Listening again after ${spanWords(now - d.at)}. Nothing was heard in between.`, { gap: [d.at, now] });
+  state.drop = null;
+  state.dirtyMeeting = true;
+}
+// While it listens, this browser notes the time every few seconds. A page that is closed or reloaded
+// mid-meeting can't say so itself: the next one finds the note and puts the stop on record.
+let beatId = null;
+function beat() {
+  const put = () => { if (state.cur && state.dictState === "listening") safeLocalSet("beat", JSON.stringify({ id: state.cur.id, at: Date.now() })); };
+  put();
+  if (!beatId) beatId = setInterval(put, 5000);
+}
+function beatStop() { clearInterval(beatId); beatId = null; safeLocalSet("beat", ""); }
+function noteClosedPage(m) {
+  let b = null;
+  try { b = JSON.parse(safeLocalGet("beat") || "null"); } catch { /* nothing usable */ }
+  safeLocalSet("beat", "");
+  if (!m || !b || b.id !== m.id || !(b.at > 0) || m.status !== "live" || m.endedAt) return;
+  const last = arr(m.drops, 300).slice(-1)[0];
+  if (last && !last.back) return;
+  m.drops = arr(m.drops, 300);
+  m.drops.push({ at: b.at, reason: "reload" });
+  addEvent(m, `Listening stopped: ${dropWhy("reload")}`, { at: b.at });
+  state.dirtyMeeting = true;
+  state.drop = openDrop(m);
+  renderDropBar();
+}
+// The alert: two falling notes, again every half minute for a few minutes, until it's listening again.
+let soundCtx = null, alarmId = null, alarmLeft = 0;
+function soundReady() {
+  try {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    if (!soundCtx) soundCtx = new AC();
+    if (soundCtx.state === "suspended") soundCtx.resume().catch(() => null);
+  } catch { /* no sound here: the bar still says it */ }
+}
+function chime() {
+  const ac = soundCtx;
+  if (!ac || ac.state !== "running" || state.settings.dropSound === false) return false;
+  try {
+    const t0 = ac.currentTime + 0.03;
+    for (const [freq, at] of [[784, 0], [523, 0.2], [784, 0.62], [523, 0.82]]) {
+      const osc = ac.createOscillator(), gain = ac.createGain();
+      osc.type = "sine";
+      osc.frequency.value = freq;
+      gain.gain.setValueAtTime(0.0001, t0 + at);
+      gain.gain.exponentialRampToValueAtTime(0.22, t0 + at + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t0 + at + 0.19);
+      osc.connect(gain).connect(ac.destination);
+      osc.start(t0 + at);
+      osc.stop(t0 + at + 0.2);
+    }
+    state.chimes = (state.chimes || 0) + 1;
+    return true;
+  } catch { return false; }
+}
+function alarmStart() {
+  alarmStop();
+  chime();
+  alarmLeft = 6;
+  alarmId = setInterval(() => { if (!state.drop || alarmLeft-- <= 0) alarmStop(); else chime(); }, 30000);
+}
+function alarmStop() { clearInterval(alarmId); alarmId = null; }
+// Fresh enough that the meeting is surely still going, so a click on the Live screen should carry on.
+const dropArmed = () => !!(state.drop && state.drop.auto && state.drop.here && cap.dict && state.cur && !state.cur.endedAt && Date.now() - state.drop.at < DROP_ARM_MS);
+function renderDropBar() {
+  const box = $("#dropBar");
+  if (!box) return;
+  box.replaceChildren();
+  const d = state.drop, m = state.cur;
+  if (!d || !m || isListening() || Date.now() - d.at > DROP_SHOW_MS) return;
+  const how = dropArmed() && state.route === "live" ? " Click anywhere on this screen, or press a key, to carry on." : "";
+  box.append(h("div", { class: "dropbar" + (d.auto ? "" : " soft"), role: "alert", "data-noresume": "" },
+    h("span", null, `Not listening since ${clockTime(d.at)}: ${dropWhy(d.reason)}.${how}`),
+    h("span", { class: "row" },
+      // Straight from the click, with nothing awaited before it: listening only starts that way.
+      cap.dict ? h("button", { type: "button", class: "btn small", id: "dropResume", onclick: () => { if (state.route !== "live") go("live"); startListening(); } }, "Resume listening") : null,
+      h("button", { type: "button", class: "btn small ghost", onclick: endMeeting }, "Meeting's over"))));
+}
+// Any click or key press on the Live screen starts listening again after a stop nobody chose.
+function resumeFromGesture(e) {
+  if (!e.isTrusted || state.route !== "live" || !dropArmed() || isListening()) return;
+  if (Date.now() - state.resumeTriedAt < 4000) return;
+  if (e.type === "keydown" && /^(Escape|Tab|Shift|Control|Alt|Meta|CapsLock)$/.test(e.key)) return;
+  const t = e.target;
+  if (t && t.closest && t.closest("[data-noresume], #listenBtn, .topbar .nav")) return;
+  startListening();
+}
+document.addEventListener("click", resumeFromGesture, true);
+document.addEventListener("keydown", resumeFromGesture, true);
+// The bar's own wording changes with time (a stop gets too old for a click to carry on).
+setInterval(() => { if (state.drop) renderDropBar(); }, 60000);
+
 // Opening a meeting that hasn't started asks once whether to start recording, so it's a choice made on
 // purpose and a moment to tell the room. Where this window can't listen, it says why instead.
 const askedToRecord = new Set();
@@ -1998,6 +2195,10 @@ function startListening() {
   if (!m) return;
   if (m.status === "transcribing") { toast("This meeting's recording is still being turned into text.", "warn", 5000); return; }
   if (!d) { toast(`${noListenWhy()} You can still type below.`, "warn", 9000); return; }
+  if (state.dictState === "starting") return;
+  // From the click: the alert sound for a later drop can only be made ready inside one.
+  soundReady();
+  state.resumeTriedAt = Date.now();
   const lang = listenLang(m);
   state.voiceBase = nextVoiceBase(m);
   let p;
@@ -2021,6 +2222,8 @@ function startListening() {
       state.skipSetupLang = true;
       state.listenNote = "Listening in this meeting's language isn't available here. Tap Resume listening to listen in your browser's language, or pick a language from the list.";
     }
+    // With the bar up the note under it is left out, so a try that failed is said here.
+    if (state.drop) toast(state.listenNote, "warn", 7000);
     renderListenUI();
   });
 }
@@ -2213,7 +2416,7 @@ function renderLive() {
     h("button", { type: "button", class: "btn", id: "autoBtn", "aria-pressed": String(!!state.settings.auto), title: "Refresh the picture automatically while people talk", onclick: (e) => { state.settings.auto = !state.settings.auto; e.currentTarget.setAttribute("aria-pressed", String(state.settings.auto)); saveSettingsSoon(); toast(state.settings.auto ? "Auto-update on." : "Auto-update off."); } }, "Auto-update"),
     h("button", { type: "button", class: "btn", onclick: () => runLiveUpdate("manual") }, "Update now"),
     h("button", { type: "button", class: "btn primary", onclick: askSayNow }, "What should I say?"),
-    h("button", { type: "button", class: "btn", onclick: endMeeting }, "End meeting"));
+    h("button", { type: "button", class: "btn", "data-noresume": "", onclick: endMeeting }, "End meeting"));
 
   const composerInput = h("input", { id: "composerText", placeholder: "Type what was said, or a note", "aria-label": "Add a line" });
   let autoTimer = null;
@@ -2276,7 +2479,8 @@ function renderListenUI() {
   const note = $("#listenNote");
   if (note) {
     note.replaceChildren();
-    if (state.listenNote) note.append(h("div", { class: "banner" }, h("span", null, state.listenNote)));
+    // A stop that's on the bar at the top is said there, once.
+    if (state.listenNote && !(state.drop && $("#dropBar .dropbar"))) note.append(h("div", { class: "banner" }, h("span", null, state.listenNote)));
     // A listener can say up front why it can't listen here (the web app on a link that isn't secure).
     else if (cap.dict && cap.dict.unavailable) note.append(h("div", { class: "banner" }, h("span", null, cap.dict.unavailable)));
     else if (!cap.dict) note.append(h("div", { class: "banner" }, h("span", null, `${noListenWhy()} Meanwhile, type below, or turn on “Add typed text automatically” and use your computer's own dictation (Win+H on Windows, press Fn twice on a Mac).`)));
@@ -2433,6 +2637,10 @@ async function endMeeting() {
   if (m.status === "transcribing") { go("after"); return; }
   if (isListening()) await stopListening();
   m.endedAt = Date.now();
+  alarmStop();
+  beatStop();
+  state.drop = null;
+  renderDropBar();
   state.dirtyMeeting = true;
   await flushSaves();
   go("after");
@@ -2449,6 +2657,7 @@ function minutesMarkdown(m) {
   list("Key points", n.key_points); list("Decisions", n.decisions);
   if (n.actions.length) lines.push("## Action items", "", "| Task | Owner | Due |", "|---|---|---|", ...n.actions.map((a) => `| ${a.task.replace(/\|/g, "/")} | ${a.owner} | ${a.due} |`), "");
   list("Open questions", n.open_questions);
+  if (gapsOf(m).length) lines.push("## Not in the record", "", gapSaid(m), "");
   if (arr(n.topics).length) lines.push("## What was discussed", "", ...n.topics.flatMap((t) => [`- ${t.topic}`, ...t.points.map((x) => `  - ${x}`)]), "");
   if (arr(n.quotes).length) lines.push("## Highlights", "", ...n.quotes.map((q) => { const who = quoteWho(m, q.who); return `- “${q.quote}”${who ? ` (${who})` : ""}${q.why ? `: ${q.why}` : ""}`; }), "");
   if (n.follow_up_email.body) lines.push("## Follow-up email", "", `**Subject:** ${n.follow_up_email.subject}`, "", n.follow_up_email.body, "");
@@ -2904,6 +3113,7 @@ function drawAfter(v) {
     h("div", { id: "minStatus", class: "status-line", style: "margin-top:8px" }),
     n ? projectRow(m) : null));
   if (state.minutesBusy) setMinutesStatus("Writing… usually 30-90 seconds.", "busy");
+  if (gapsOf(m).length) v.append(h("div", { class: "banner", id: "gapNote" }, h("span", null, gapSaid(m))));
   // Hours of talk: more than goes into one request for minutes, so say which end is kept whole.
   if (txChars(m) > 50000 && bytes(txLines(m, Infinity)) > MINUTES_TRANSCRIPT_BYTES) v.append(h("div", { class: "banner" }, h("span", null, "This is a very long transcript. The minutes cover the later part in full and may miss detail from the start.")));
   if (!n) {
@@ -3994,7 +4204,7 @@ async function init(hotData) {
   subscribeLists();
   const want = hotData.meetingId || safeLocalGet("lastMeeting");
   if (want) {
-    try { const m = await loadMeeting(want); if (m && m.mode !== "werewolf") { state.cur = m; resetLiveRuntime(); } } catch (e) { console.warn(e); }
+    try { const m = await loadMeeting(want); if (m && m.mode !== "werewolf") { state.cur = m; resetLiveRuntime(); noteClosedPage(m); } } catch (e) { console.warn(e); }
   }
   state.booted = true;
   const fromHash = location.hash.slice(1);

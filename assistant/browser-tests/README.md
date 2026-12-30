@@ -8,7 +8,12 @@ npm i --no-save playwright-core
 node assistant/browser-tests/drops.cjs      # listening that stops by itself: the record, the bar, the sound, click to resume, the hourly renewal
 node assistant/browser-tests/backup.cjs     # the backup recording: set-up, a drop, playback, download, expiry, failures
 node assistant/browser-tests/calendar.cjs   # the question when a calendar meeting starts
+node assistant/browser-tests/tour.cjs       # a walk through the everyday flows; prints what it saw as OBS lines
 ```
+
+`tour.cjs` is for comparing two versions of the page: run it once as it is and once with
+`PAGE_ROOT=<a folder holding the other index.html>`, and diff the two outputs. On 30 Dec 2026 the page
+before and after the capture work gave the same lines.
 
 `CHROME=/path/to/chrome` picks the browser (default `/usr/bin/google-chrome`).
 

@@ -25,6 +25,8 @@ function standIn(mode) {
     if (mode === "denied") return err("NotAllowedError");
     if (mode === "nomic") return err("NotFoundError");
     if (mode === "consent" && !localStorage.getItem("__consent")) { localStorage.setItem("__consent", "1"); setTimeout(() => location.reload(), 300); return err("NotAllowedError"); }
+    // The person takes a few seconds to answer claude.ai's question; the page reloads when they say yes.
+    if (mode === "consent-slow" && !localStorage.getItem("__consent")) { localStorage.setItem("__consent", "1"); setTimeout(() => location.reload(), 4000); return err("NotAllowedError"); }
     return real(c).then((s) => { window.__mic.streams.push(s); return s; });
   };
   if (mode === "nostore") { const open = indexedDB.open.bind(indexedDB); indexedDB.open = (name, ...a) => { if (/allknowing/.test(name)) throw new DOMException("stand-in", "SecurityError"); return open(name, ...a); }; }
@@ -205,17 +207,45 @@ async function open(browser, mode, before) {
     await page.waitForTimeout(900);
     await page.click("#view-home button:text-is('Set up on this device')");
     await page.click(".modal button:text-is('Allow the microphone')");
-    expect("a refusal is said plainly once it's clear the page isn't reloading", await t.until(async () => (await page.$eval(".chk-list li:nth-child(2)", (e) => e.className)).includes("bad"), 9000) && /not allowed in this window/.test(await t.modalText()) && /can't keep a backup recording/.test(await t.modalText()), await t.modalText());
+    await page.waitForTimeout(6500);
+    expect("a try that fails isn't called a refusal: claude.ai may still be asking", /claude\.ai should be asking whether AllKnowing may use the microphone/.test(await t.modalText()) && !(await page.$eval(".chk-list li:nth-child(2)", (e) => e.className)).includes("bad") && (await page.isVisible(".modal button:text-is('I said no')")) && (await page.isVisible(".modal button:text-is(\"I wasn't asked\")")), await t.modalText());
+    await page.click(".modal button:text-is('I said no')");
+    expect("“I said no” says how to allow it after all", (await page.$eval(".chk-list li:nth-child(2)", (e) => e.className)).includes("bad") && /switched off for AllKnowing\. To allow it, open this page's Permissions menu/.test(await t.modalText()) && /can't keep a backup recording/.test(await t.modalText()), await t.modalText());
+    await page.click(".modal button:text-is('Done')");
+    await page.click("#view-home button:text-is('Set up on this device')");
+    await page.click(".modal button:text-is('Allow the microphone')");
+    await page.click(".modal button:text-is(\"I wasn't asked\")");
+    expect("“I wasn't asked” says where the microphone is and isn't given", /this window isn't given a microphone, or the browser is blocking it/.test(await t.modalText()) && /claude\.ai in Chrome does/.test(await t.modalText()), await t.modalText());
     await page.click(".modal button:text-is('Done')");
     await page.click("text=New meeting");
     await page.fill("#pTitle", "No mic");
     await page.click(".nav button:text-is('Live')");
     await page.waitForTimeout(400);
+    const asked = await page.evaluate(() => window.__mic.calls);
     await page.click(".modal button:text-is('Start recording')");
     await t.until(async () => (await t.dict()).state === "listening");
-    const calls = await page.evaluate(() => window.__mic.calls);
     await t.say("Still listening without the recording.");
-    expect("without the microphone, listening works as before and nothing asks again", (await t.lines()).some((l) => l.includes("Still listening")) && calls === 1 && /Set up backup recording/.test(await t.pill()), `${calls} | ${await t.pill()}`);
+    const calls = await page.evaluate(() => window.__mic.calls);
+    expect("without the microphone, listening works as before and nothing asks again", (await t.lines()).some((l) => l.includes("Still listening")) && calls === asked && /Set up backup recording/.test(await t.pill()), `${asked} -> ${calls} | ${await t.pill()}`);
+    await page.context().close();
+  }
+
+  // ================= the answer to claude.ai's question takes a while, and the check is closed meanwhile =================
+  {
+    const { page } = await open(browser, "consent-slow");
+    const t = tools(page);
+    await page.goto(site.url);
+    await page.waitForTimeout(900);
+    await page.click("#view-home button:text-is('Set up on this device')");
+    await page.click(".modal button:text-is('Allow the microphone')");
+    await page.waitForTimeout(600);
+    expect("while claude.ai's question is open the check waits, with no verdict", /claude\.ai should be asking/.test(await t.modalText()));
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(5200);
+    expect("closed meanwhile, then allowed: after the reload the check still comes back", /The page reloaded to switch the microphone on/.test(await t.modalText()) && (await page.isVisible(".modal button:text-is('Finish')")), await t.modalText());
+    await page.click(".modal button:text-is('Finish')");
+    expect("…and finishes", await t.until(async () => (await page.$eval(".chk-list li:nth-child(2)", (e) => e.className)).includes("ok")), await t.modalText());
+    await page.keyboard.press("Escape");
     await page.context().close();
   }
 

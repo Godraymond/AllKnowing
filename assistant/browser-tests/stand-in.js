@@ -128,8 +128,23 @@ window.__events = [];
     onState: (f) => { dh.state.push(f); return () => null; },
   };
   const mcp = {
-    callTool: async (server, tool, input) => {
-      window.__events.push({ kind: "mcp", tool, input });
+    // A watch as the types describe it: it answers once, again at each refetchInterval (30 s at the
+    // least), hands failures to the handler, and never asks the viewer anything.
+    watchTool: (server, tool, input, handler, opts = {}) => {
+      window.__events.push({ kind: "mcp.watch", tool, input, every: opts.refetchInterval });
+      let on = true;
+      const run = async () => {
+        if (!on) return;
+        window.__watchRuns = (window.__watchRuns || 0) + 1;
+        try { const result = await mcp.callTool(server, tool, input, { watch: true }); if (on) handler({ type: "data", result }); }
+        catch (error) { if (on) handler({ type: "error", error }); }
+      };
+      setTimeout(run, 5);
+      const id = opts.refetchInterval ? setInterval(run, Math.max(30000, opts.refetchInterval)) : null;
+      return () => { on = false; clearInterval(id); };
+    },
+    callTool: async (server, tool, input, opts) => {
+      if (!(opts && opts.watch)) window.__events.push({ kind: "mcp", tool, input, active: !!(navigator.userActivation && navigator.userActivation.isActive) });
       if (server !== "Microsoft 365") throw { code: "server_not_connected" };
       if (tool === "outlook_calendar_search" && window.__calFail) throw { code: window.__calFail, message: "stand-in failure" };
       if (tool === "outlook_calendar_search" && window.__cal) return { content: window.__cal.map((e) => ({ type: "text", text: JSON.stringify(e) })).concat([{ type: "text", text: JSON.stringify({ offset: window.__cal.length, totalResultCount: window.__cal.length }) }]) };

@@ -36,7 +36,10 @@ async function open(browser, before) {
     until: async (fn, ms = 6000) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { try { if (await fn()) return true; } catch { /* not yet */ } await page.waitForTimeout(60); } return false; },
     dict: () => page.evaluate(() => ({ state: window.__dict.state, starts: window.__dict.starts.length, last: window.__dict.starts[window.__dict.starts.length - 1] })),
     modal: () => page.textContent(".modal").catch(() => ""),
+    watches: () => page.evaluate(() => window.__events.filter((e) => e.kind === "mcp.watch" && e.tool === "outlook_calendar_search")),
     calls: () => page.evaluate(() => window.__events.filter((e) => e.kind === "mcp" && e.tool === "outlook_calendar_search")),
+    runs: () => page.evaluate(() => window.__watchRuns || 0),
+    note: () => page.textContent("#calNote").catch(() => ""),
     meetings: async () => { const s = await page.evaluate(() => Object.fromEntries(window.__store)); return Object.keys(s).filter((k) => k.startsWith(`data/users/u_test123/home/meetings/`) && !k.includes("/parts/")).map((k) => s[k]); },
   });
 
@@ -46,8 +49,9 @@ async function open(browser, before) {
     const t = tools(page);
     await page.goto(site.url);
     await page.waitForTimeout(900);
-    const call = (await t.calls())[0];
-    expect("it asks Outlook for the day, with times that carry their zone", !!call && /Z$/.test(call.input.afterDateTime) && /Z$/.test(call.input.beforeDateTime) && call.input.order === "oldest", JSON.stringify(call));
+    const call = (await t.watches())[0];
+    expect("it watches Outlook for today and tomorrow, with times that carry their zone, every 10 minutes", !!call && /Z$/.test(call.input.afterDateTime) && /Z$/.test(call.input.beforeDateTime) && call.input.order === "oldest" && call.every === 600000 && new Date(call.input.beforeDateTime) - new Date(call.input.afterDateTime) === 48 * 3600000, JSON.stringify(call));
+    expect("…as a watch: nothing is asked of Outlook by a call nobody clicked for", (await t.calls()).length === 0, JSON.stringify(await t.calls()));
     expect("it asks to record the meeting that's about to start", await t.until(async () => /Start recording\?/.test(await t.modal())) && /Quarterly Review starts at .*, from your Outlook calendar\./.test(await t.modal()), await t.modal());
     expect("…the entry with the people on it, not one's own placeholder", /Dana Park, Sam Ortiz/.test(await t.modal()) && !/@example/.test(await t.modal()), await t.modal());
     expect("…and says to tell the room", /Let everyone in the meeting know it's listening\./.test(await t.modal()));
@@ -82,6 +86,13 @@ async function open(browser, before) {
     await page.waitForTimeout(200);
     ms = await t.meetings();
     expect("“Not this one” makes nothing", ms.length === 1 && (await t.dict()).state === "idle");
+    expect("Settings says when the calendar was read, and what's ahead", /Calendar read at .*: 2 meetings in the next 24 hours\./.test(await t.note()), await t.note());
+    // looking at a later meeting early and saying no doesn't stop the question when it starts
+    await page.clock.fastForward(3 * 3600000 - 2 * 60000);
+    await page.waitForTimeout(400);
+    await page.clock.fastForward(21000);
+    await page.waitForTimeout(400);
+    expect("…and that meeting is still asked about when its time comes", /Supplier catch-up starts at/.test(await t.modal()), await t.modal());
     await page.context().close();
   }
 
@@ -144,12 +155,16 @@ async function open(browser, before) {
     await page.goto(site.url);
     await page.waitForTimeout(900);
     await page.click(".modal button:text-is('Not this one')");
-    await page.uncheck("#setCal");
-    await page.waitForTimeout(900);
-    const n = (await t.calls()).length;
+    const before = await t.runs();
     await page.clock.fastForward(11 * 60000);
     await page.waitForTimeout(300);
-    expect("switched off in Settings: Outlook isn't asked again and the card goes", (await t.calls()).length === n && !(await page.isVisible("#comingUp")));
+    expect("while it's on, the calendar is read again every 10 minutes", (await t.runs()) === before + 1, `${before} -> ${await t.runs()}`);
+    await page.uncheck("#setCal");
+    await page.waitForTimeout(900);
+    const n = await t.runs();
+    await page.clock.fastForward(11 * 60000);
+    await page.waitForTimeout(300);
+    expect("switched off in Settings: Outlook isn't asked again and the card goes", (await t.runs()) === n && !(await page.isVisible("#comingUp")) && (await t.note()) === "", `${n} -> ${await t.runs()} | ${await t.note()}`);
     await page.context().close();
   }
   {
@@ -159,6 +174,17 @@ async function open(browser, before) {
     await page.clock.fastForward(21000);
     await page.waitForTimeout(300);
     expect("Outlook not answering: no question, no card, nothing breaks", !(await page.isVisible(".modal")) && !(await page.isVisible("#comingUp")));
+    const t = tools(page);
+    expect("…and Settings says why, in words", /Couldn't read your calendar: Reconnect Microsoft 365/.test(await t.note()), await t.note());
+    // Outlook wants an OK: the watch never asks, the button does
+    await page.evaluate(() => { window.__calFail = "approval_required"; });
+    await page.clock.fastForward(11 * 60000);
+    await page.waitForTimeout(300);
+    expect("needing an OK is said, and nothing was asked without a click", /needs your approval/.test(await t.note()) && (await t.calls()).length === 0, await t.note());
+    await page.evaluate(() => { window.__calFail = ""; });
+    await page.click("#calCheck");
+    await page.waitForTimeout(500);
+    expect("“Check now” asks from the click, and the list comes back", (await t.calls()).length === 1 && (await t.calls())[0].active === true && /Calendar read at/.test(await t.note()) && (await page.isVisible("#comingUp")), `${JSON.stringify(await t.calls())} | ${await t.note()}`);
     await page.context().close();
   }
   {

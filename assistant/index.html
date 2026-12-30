@@ -1305,6 +1305,7 @@ function renderHome() {
   if (state.listsLoaded && !state.meetings.length) left.append(h("div", { class: "card" }, renderVisual(EXAMPLE_VISUAL, "Example of a live visual summary")));
   v.append(h("div", { class: "home-grid" }, left, right));
   renderComingUp();
+  calNote();
 }
 function confirmDelete(m) {
   const md2 = modal("Delete this?", h("p", null, `“${m.title || "Untitled"}” and its transcript will be deleted. Follow-ups already created stay${m.project && canFile() ? ", and so does a copy already filed in a Claude project" : ""}.`), [
@@ -1328,7 +1329,8 @@ function renderSettingsCard() {
         h("div", { class: "field" }, h("label", { for: "setEvery" }, "Auto-update at most every"), selectEl("setEvery", [["30", "30 seconds"], ["45", "45 seconds"], ["60", "1 minute"], ["120", "2 minutes"], ["300", "5 minutes"]], String(s.autoEvery), (v2) => set("autoEvery")(Number(v2))))),
       h("label", { class: "check" }, h("input", { type: "checkbox", checked: s.zhMinutes !== false, onchange: (e) => set("zhMinutes")(e.target.checked) }), "Add a 繁體中文 version to meeting minutes"),
       h("label", { class: "check" }, h("input", { type: "checkbox", id: "setDropSound", checked: s.dropSound !== false, onchange: (e) => set("dropSound")(e.target.checked) }), "Play a sound when listening stops by itself, and when a calendar meeting starts"),
-      cap.mcp ? h("label", { class: "check" }, h("input", { type: "checkbox", id: "setCal", checked: s.calPrompt !== false, onchange: (e) => { set("calPrompt")(e.target.checked); if (e.target.checked) calLoad(true); else renderComingUp(); } }), "Ask to record when a meeting in my Outlook calendar starts") : null,
+      cap.mcp ? h("label", { class: "check" }, h("input", { type: "checkbox", id: "setCal", checked: s.calPrompt !== false, onchange: (e) => { set("calPrompt")(e.target.checked); calStart(); } }), "Ask to record when a meeting in my Outlook calendar starts") : null,
+      cap.mcp ? h("div", { class: "row" }, h("span", { id: "calNote", class: "small-text muted" }), h("button", { type: "button", class: "btn small ghost", id: "calCheck", onclick: (e) => calCheckNow(e.currentTarget) }, "Check now")) : null,
       backupField(),
       filingField(),
       notesField()));
@@ -2454,7 +2456,7 @@ async function recExpire() {
     await recDelete(old);
   } catch (e) { console.warn("recordings", e); }
 }
-const recExt = (take) => (/mp4/.test(take.mime || "") ? "m4a" : "webm");
+const recExt = (take) => (/mp4/.test(take.mime || "") ? "mp4" : "webm");
 const takeSecs = (t) => Math.max(0, ((t.endedAt || t.startedAt) - t.startedAt) / 1000);
 const mb = (bytes) => (bytes < 1048576 ? `${Math.max(1, Math.round(bytes / 1024))} KB` : `${(bytes / 1048576).toFixed(1)} MB`);
 // Plays a take in the page, from a time in it when one is given. The browser can't jump about in a
@@ -2574,7 +2576,9 @@ function openDeviceCheck(resumed) {
     c.ended = true;
     if (d && c.dict !== "idle") { d.stop().catch(() => null); setTimeout(() => { if (state.check === c) state.check = null; }, 4000); }
     else state.check = null;
-    safeLocalSet("micAsk", "");
+    // Closed while claude.ai's question may still be open: a yes still reloads the page, and the check
+    // carries on then.
+    if (!c.asking) safeLocalSet("micAsk", "");
     safeLocalSet("check", JSON.stringify(c.result));
     if (P.mode === "db") { const ref = P.homeRef.collection("devices").doc(deviceId()); serial(ref.path, () => ref.set({ ...c.result, updatedAt: Date.now() })).catch((e) => console.warn("check", e)); }
     renderRecUI();
@@ -2589,6 +2593,7 @@ function openDeviceCheck(resumed) {
       ? (c.result.hidden === false ? "The microphone works here, but the recording stopped while the window was hidden, so keep this window in view during a meeting." : "This device is set up. The sound is kept here while AllKnowing listens, so a stretch that listening misses can still be played or downloaded.")
       : "This window can't keep a backup recording. Listening still works as before, and AllKnowing says so the moment it stops.";
     skip.hidden = true;
+    skip.textContent = "Skip this";
     act.textContent = "Done";
     act.onclick = () => md.close();
   };
@@ -2625,15 +2630,18 @@ function openDeviceCheck(resumed) {
     }, (e) => {
       act.disabled = false;
       if (e && (e.name === "NotAllowedError" || e.name === "SecurityError")) {
-        // Allowing it the first time reloads the page, and this try still fails. If the page is still
-        // here in a few seconds it wasn't that: it was refused, or this window isn't given one.
-        mark("mic", "busy", "if you just allowed it, the page reloads now…");
-        setTimeout(() => {
-          if (state.check !== c) return;
-          safeLocalSet("mic", "");
-          mark("mic", false, "not allowed in this window. If you were asked and said no, allow it from this page's Permissions menu and check again. The Claude desktop app only gives a page the microphone beside a chat or opened full page (not in the Code tab), and the phone apps don't at all: claude.ai in Chrome does.");
-          done();
-        }, 5000);
+        // The first time, claude.ai asks, and this try fails whatever the answer; a yes reloads the page
+        // and the check carries on from there. So this isn't a refusal yet: only the person can say
+        // whether they were asked and what they answered.
+        c.asking = true;
+        mark("mic", "busy", "claude.ai should be asking you now…");
+        say.textContent = "claude.ai should be asking whether AllKnowing may use the microphone. Say yes there: the page reloads and this check carries on by itself.";
+        const refused = (why) => { c.asking = false; safeLocalSet("mic", ""); safeLocalSet("micAsk", ""); mark("mic", false, why); done(); };
+        act.textContent = "I wasn't asked";
+        act.onclick = () => refused("this window isn't given a microphone, or the browser is blocking it for claude.ai. The Claude desktop app only gives a page the microphone beside a chat or opened full page (not in the Code tab), and the phone apps don't at all: claude.ai in Chrome does. In a browser, check the padlock in the address bar allows the microphone.");
+        skip.hidden = false;
+        skip.textContent = "I said no";
+        skip.onclick = () => refused("switched off for AllKnowing. To allow it, open this page's Permissions menu, turn the microphone on, and check again.");
       } else { mark("mic", false, micSaid(e)); done(); }
     });
   };
@@ -2744,7 +2752,7 @@ function micAsked() {
    click makes the meeting from the invite and starts listening. This only happens while AllKnowing is
    open: a page can't tell that a call has started on the computer. */
 const CAL_EVERY_MS = 10 * 60000, CAL_EARLY_MS = 2 * 60000, CAL_LATE_MS = 15 * 60000;
-const cal = { events: [], at: 0, busy: false, error: "" };
+const cal = { events: [], at: 0, error: "", code: "", stop: null, day: "" };
 const calOn = () => !!(cap.mcp && state.settings.calPrompt !== false);
 const evKey = (ev) => `${ev.id || ev.subject || ""}|${(ev.start && ev.start.dateTime) || ""}`;
 const evTime = (ev) => { const d = evDate(ev.start); return d ? d.getTime() : 0; };
@@ -2761,28 +2769,64 @@ function calMark(ev) {
   safeLocalSet("calAsked", JSON.stringify(seen));
 }
 const calAsked = (ev, seen = calSeen()) => !!(seen[evKey(ev)] || seen[`at|${evTime(ev)}`]);
-async function calLoad(force) {
-  if (!calOn() || cal.busy || (!force && Date.now() - cal.at < CAL_EVERY_MS)) return;
-  cal.busy = true;
-  try {
-    const now = Date.now();
-    const res = await cap.mcp.callTool(SERVER, "outlook_calendar_search", { query: "*", afterDateTime: new Date(now - 3600000).toISOString(), beforeDateTime: new Date(now + 18 * 3600000).toISOString(), order: "oldest", limit: 25 });
-    const people = (ev) => arr(ev.namedAttendees, 60).length || arr(ev.attendees, 60).length;
-    const seen = new Map();
-    // The same meeting twice in the calendar (one's own entry and the invite): the one with the people on it.
-    for (const ev of eventsFromResult(res).filter((x) => !x.isAllDay && evTime(x) && x.calendarOwnerResponse !== "declined")) {
-      const k = `${evTime(ev)}|${normKey(ev.subject)}`;
-      if (!seen.has(k) || people(ev) > people(seen.get(k))) seen.set(k, ev);
-    }
-    cal.events = [...seen.values()].sort((a, b) => evTime(a) - evTime(b));
-    cal.error = "";
-  } catch (e) {
-    cal.events = [];
-    cal.error = mcpErrorText(e);
+// What is asked of Outlook: today and tomorrow, the same question all day so the answer can be watched.
+// Times carry their zone (where the mailbox's own can't be read, one without is taken as UTC).
+function calInput() {
+  const d0 = new Date();
+  d0.setHours(0, 0, 0, 0);
+  return { query: "*", afterDateTime: d0.toISOString(), beforeDateTime: new Date(d0.getTime() + 48 * 3600000).toISOString(), order: "oldest", limit: 25 };
+}
+function calTake(res) {
+  const people = (ev) => arr(ev.namedAttendees, 60).length || arr(ev.attendees, 60).length;
+  const seen = new Map();
+  // The same meeting twice in the calendar (one's own entry and the invite): the one with the people on it.
+  for (const ev of eventsFromResult(res).filter((x) => !x.isAllDay && evTime(x) && x.calendarOwnerResponse !== "declined")) {
+    const k = `${evTime(ev)}|${normKey(ev.subject)}`;
+    if (!seen.has(k) || people(ev) > people(seen.get(k))) seen.set(k, ev);
   }
+  cal.events = [...seen.values()].sort((a, b) => evTime(a) - evTime(b));
   cal.at = Date.now();
-  cal.busy = false;
+  cal.error = "";
+  cal.code = "";
   renderComingUp();
+  calNote();
+  calTick();
+}
+// Outlook saying no (not connected, switched off for this page, needs an OK) takes the list away; a
+// passing failure keeps the last one.
+function calFail(e) {
+  cal.code = (e && e.code) || "upstream_error";
+  cal.error = mcpErrorText(e);
+  if (/^(needs_reauth|server_not_connected|server_not_found|selection_required|blocked_by_policy|approval_required|consent_required|not_in_manifest|not_granted|capability_disabled|capability_removed)$/.test(cal.code)) cal.events = [];
+  renderComingUp();
+  calNote();
+}
+// A watch, not a call on a timer: a watch never puts a question to the viewer by itself, pauses while
+// the page is hidden and catches up on return. Where Outlook wants an OK first, Settings says so and
+// "Check now" asks from a click.
+function calStart() {
+  if (cal.stop) { try { cal.stop(); } catch { /* gone */ } cal.stop = null; }
+  cal.day = localISODate();
+  if (!calOn()) { cal.events = []; cal.error = ""; cal.code = ""; renderComingUp(); calNote(); return; }
+  if (typeof cap.mcp.watchTool !== "function") { calFail({ code: "capability_removed" }); return; }
+  try {
+    cal.stop = cap.mcp.watchTool(SERVER, "outlook_calendar_search", calInput(), (ev) => { if (ev && ev.type === "data") calTake(ev.result); else calFail(ev && ev.error); }, { cache: { staleTime: 5 * 60000, gcTime: 30 * 60000 }, refetchInterval: CAL_EVERY_MS });
+  } catch (e) { calFail(e); }
+}
+// From a click in Settings: one call, which is where claude.ai asks if it needs to.
+async function calCheckNow(btn) {
+  if (!cap.mcp) return;
+  btn.disabled = true;
+  try { calTake(await cap.mcp.callTool(SERVER, "outlook_calendar_search", calInput(), { cache: { staleTime: 0, gcTime: 30 * 60000 } })); }
+  catch (e) { calFail(e); }
+  btn.disabled = false;
+}
+function calNote() {
+  const el = $("#calNote");
+  if (!el) return;
+  const n = cal.events.filter((ev) => evTime(ev) > Date.now() - CAL_LATE_MS && evTime(ev) < Date.now() + 24 * 3600000).length;
+  el.className = "small-text " + (cal.error ? "status-line bad" : "muted");
+  el.textContent = !calOn() ? "" : cal.error ? `Couldn't read your calendar: ${cal.error}` : cal.at ? `Calendar read at ${clockTime(cal.at)}: ${n ? plural(n, "meeting") : "nothing"} in the next 24 hours.` : "Reading your calendar…";
 }
 // The meeting to ask about now, if there is one: the entry with the most people on it for that start.
 function calDue() {
@@ -2793,7 +2837,8 @@ function calDue() {
 }
 function calTick() {
   if (!calOn() || !state.booted) return;
-  calLoad();
+  // A new day is a new question.
+  if (cal.day && cal.day !== localISODate()) { calStart(); return; }
   const ev = calDue();
   if (!ev) return;
   // Already listening as it starts (or it dropped a moment ago, or the open meeting is under way): that
@@ -2801,6 +2846,8 @@ function calTick() {
   const m = state.cur;
   if (isListening() || state.drop || (m && m.startedAt && !m.endedAt && (m.event === evKey(ev) || Date.now() - (m.updatedAt || 0) < 20 * 60000))) { calMark(ev); return; }
   if (state.check || document.querySelector(".overlay") || !cap.dict || cap.dict.unavailable) return;
+  // Asked once: closing the question means no.
+  calMark(ev);
   calAsk(ev);
 }
 // The meeting that's open and waiting to start is the one to record into; otherwise a new one.
@@ -2836,7 +2883,6 @@ function recordEvent(ev, noAudio) {
   saveMeeting(m);
 }
 function calAsk(ev) {
-  calMark(ev);
   const t = evTime(ev), late = Date.now() > t + 60000;
   const open = calUsesOpen(state.cur, ev);
   const backup = recWanted();
@@ -4954,7 +5000,7 @@ async function init(hotData) {
   if (calOn()) {
     const firstClick = (e) => { if (e.isTrusted) { document.removeEventListener("click", firstClick, true); soundReady(); } };
     document.addEventListener("click", firstClick, true);
-    calLoad(true).then(calTick);
+    calStart();
   }
 }
 const hot = window.claude && window.claude.hot;

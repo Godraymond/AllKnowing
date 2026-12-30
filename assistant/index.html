@@ -2391,7 +2391,8 @@ function renderRecUI() {
   // A pill that does something is a button, for the keyboard too.
   const press = (fn) => { el.onclick = fn; el.setAttribute("role", "button"); el.setAttribute("tabindex", "0"); el.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); fn(); } }; };
   const m = state.cur;
-  if (!recCan() || state.settings.backup === false || !m || m.noAudio || m.status === "transcribing") { el.hidden = true; return; }
+  // Nothing to show where the recorder can't run, isn't wanted, or (a window that can't listen) never starts.
+  if (!recCan() || state.settings.backup === false || !m || m.noAudio || m.status === "transcribing" || !cap.dict || cap.dict.unavailable) { el.hidden = true; return; }
   if (rec.state === "on") {
     const silent = recSilent();
     el.className = "pill rec" + (silent ? " warn" : " on");
